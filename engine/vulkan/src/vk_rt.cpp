@@ -220,13 +220,24 @@ Context::Context() : impl_(new Impl) {
     vkGetPhysicalDeviceFeatures2(i.phys, &f2);
     // The chain now holds every feature the device offers and is enabled as is
     // (8/16-bit storage, float16/int8, descriptor indexing for the sec4[4]
-    // expert-chunk array, coopmat). robustBufferAccess is the exception: the
-    // kernels are ports of the Metal set, which runs without bounds-checked
-    // buffer access, and on Borealis/Honeykrisp the robust path checks every load
-    // (M1 Max: 14 -> 21 tok/s decode, 43 -> 78 tok/s prefill with it off).
-    // STRATA_VK_ROBUST=1 turns it back on to debug a suspected OOB access.
-    const char* robust = std::getenv("STRATA_VK_ROBUST");
-    f2.features.robustBufferAccess = (robust && robust[0] == '1') ? f2.features.robustBufferAccess : VK_FALSE;
+    // expert-chunk array, coopmat). robustBufferAccess depends on the driver:
+    // Borealis bounds-checks every buffer load in the shader (M1 Max decode
+    // 13.9 -> 20.3 tok/s, prefill 43 -> 78 tok/s with it off), while ANV checks
+    // in hardware and runs slower with it off (B60 decode 144 -> 112 tok/s).
+    // So it is turned off on Borealis only. STRATA_VK_ROBUST=0 turns it off on
+    // any driver; STRATA_VK_ROBUST=1 keeps whatever the device offers.
+    {
+        VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 dp2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        dp2.pNext = &drv;
+        vkGetPhysicalDeviceProperties2(i.phys, &dp2);
+        const char* robust = std::getenv("STRATA_VK_ROBUST");
+        const bool off = robust && robust[0] ? robust[0] == '0'
+                                             : std::strstr(drv.driverName, "Borealis") != nullptr;
+        if (off) f2.features.robustBufferAccess = VK_FALSE;
+        fprintf(stderr, "strata-vk: driver %s, robustBufferAccess=%u\n", drv.driverName,
+                (unsigned)f2.features.robustBufferAccess);
+    }
     dci.pNext = &f2;
     VkResult dr = vkCreateDevice(i.phys, &dci, nullptr, &i.dev);
     if (dr != VK_SUCCESS) {
