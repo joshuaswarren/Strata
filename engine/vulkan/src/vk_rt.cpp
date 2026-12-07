@@ -218,17 +218,15 @@ Context::Context() : impl_(new Impl) {
     f12.pNext = &cm;
 #endif
     vkGetPhysicalDeviceFeatures2(i.phys, &f2);
-    // keep only what the device actually offers
-    f12.storageBuffer8BitAccess &= VK_TRUE;
-    f12.uniformAndStorageBuffer8BitAccess &= VK_TRUE;
-    f11.storageBuffer16BitAccess &= VK_TRUE;
-    f12.shaderFloat16 &= VK_TRUE;
-    f12.shaderInt8 &= VK_TRUE;
-    // sec4[4] expert-chunk array is indexed by a divergent chunk_idx.
-    f12.descriptorIndexing &= VK_TRUE;
-    f12.shaderStorageBufferArrayNonUniformIndexing &= VK_TRUE;
-    f12.runtimeDescriptorArray &= VK_TRUE;
-    f2.features.shaderInt16 &= VK_TRUE;
+    // The chain now holds every feature the device offers and is enabled as is
+    // (8/16-bit storage, float16/int8, descriptor indexing for the sec4[4]
+    // expert-chunk array, coopmat). robustBufferAccess is the exception: the
+    // kernels are ports of the Metal set, which runs without bounds-checked
+    // buffer access, and on Borealis/Honeykrisp the robust path checks every load
+    // (M1 Max: 14 -> 21 tok/s decode, 43 -> 78 tok/s prefill with it off).
+    // STRATA_VK_ROBUST=1 turns it back on to debug a suspected OOB access.
+    const char* robust = std::getenv("STRATA_VK_ROBUST");
+    f2.features.robustBufferAccess = (robust && robust[0] == '1') ? f2.features.robustBufferAccess : VK_FALSE;
     dci.pNext = &f2;
     VkResult dr = vkCreateDevice(i.phys, &dci, nullptr, &i.dev);
     if (dr != VK_SUCCESS) {
