@@ -759,6 +759,11 @@ Buffer Context::alloc(size_t bytes) {
                 }
 #endif
                 std::fflush(stderr);
+                // One refusal poisons the heap budget to heap_used; a drain
+                // only helps if the next attempt sees the real room again.
+                for (uint32_t hb = 0; hb < i.heap_budget.size() &&
+                     hb < i.mem_props.memoryHeapCount; ++hb)
+                    i.heap_budget[hb] = i.mem_props.memoryHeaps[hb].size;
                 sleep(4);
                 Buffer r = alloc(bytes);
                 --depth;
@@ -1203,8 +1208,8 @@ staged:
                     mai.allocationSize = req.size;
                     mai.memoryTypeIndex = t;
                     VkResult ar = vkAllocateMemory(i.dev, &mai, nullptr, &b->mem);
-                    if (ar != VK_SUCCESS ||
-                        vkBindBufferMemory(i.dev, b->buf, b->mem, 0) != VK_SUCCESS) {
+                    if ((ar != VK_SUCCESS ||
+                        vkBindBufferMemory(i.dev, b->buf, b->mem, 0) != VK_SUCCESS)) {
                         uint32_t hh = (t != UINT32_MAX) ? i.mem_props.memoryTypes[t].heapIndex : 999u;
                         std::fprintf(stderr,
                                      "strata-vk: dl-wrap chunk alloc FAILED ar=%d type=%u heap=%u used=%llu budget=%llu req=%llu\n",
@@ -1213,6 +1218,31 @@ staged:
                                      (unsigned long long)(hh < i.heap_budget.size() ? i.heap_budget[hh] : 0),
                                      (unsigned long long)req.size);
                         std::fflush(stderr);
+                        if (b->mem) vkFreeMemory(i.dev, b->mem, nullptr);
+                        // Reserve boundary reached mid-grid: place this chunk
+                        // in the HOST_VISIBLE heap instead of failing the
+                        // section (whose whole-section mirror fallback is a
+                        // >2 GiB single GTT BO and cannot place here).
+                        uint32_t ht = pick_mem_type(i, req.memoryTypeBits, req.size);
+                        if (ht != UINT32_MAX) {
+                            VkMemoryAllocateInfo hmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                            hmai.allocationSize = req.size;
+                            hmai.memoryTypeIndex = ht;
+                            if (vkAllocateMemory(i.dev, &hmai, nullptr, &b->mem) == VK_SUCCESS &&
+                                vkBindBufferMemory(i.dev, b->buf, b->mem, 0) == VK_SUCCESS) {
+                                b->alloc_size = req.size;
+                                b->mem_type = ht;
+                                uint32_t h2 = i.mem_props.memoryTypes[ht].heapIndex;
+                                if (h2 < i.heap_used.size()) i.heap_used[h2] += req.size;
+                                vk_check(vkMapMemory(i.dev, b->mem, 0, clen, 0, &b->mapped),
+                                         "vkMapMemory");
+                                std::memcpy(b->mapped, cp, clen);
+                                top->subs.push_back(b);
+                                impl_->bufs.push_back(b);
+                                r.chunks->push_back(b);
+                                continue;
+                            }
+                        }
                         if (b->mem) vkFreeMemory(i.dev, b->mem, nullptr);
                         vkDestroyBuffer(i.dev, b->buf, nullptr);
                         delete b; ok = false; break;
