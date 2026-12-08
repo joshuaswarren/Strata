@@ -745,6 +745,12 @@ Buffer Context::alloc(size_t bytes) {
         // is per-piece through chunks[]; ->ptr stays null.
         const VkDeviceSize hw_cap = std::min<VkDeviceSize>(
             1536ull << 20, i.max_storage_range ? (VkDeviceSize)i.max_storage_range : ~(VkDeviceSize)0);
+        // A dead process's GTT residency releases through TTM over tens of
+        // seconds (a multi-GiB aborted load takes minutes). The piece grid is
+        // the last resort: hold each piece open on a shared 120 s deadline
+        // while the kernel drains instead of failing the tier at once.
+        const auto drain_deadline_ =
+            std::chrono::steady_clock::now() + std::chrono::seconds(120);
         for (unsigned tier = 0; hw_cap >= (8ull << 20); ++tier) {
             // Tiered: earlier sections' GTT-backed overflow chunks consume the
             // host-visible heap, so a failing tier retries the whole grid on a
@@ -788,26 +794,51 @@ Buffer Context::alloc(size_t bytes) {
                 }
                 VkMemoryRequirements preq;
                 vkGetBufferMemoryRequirements(i.dev, pb->buf, &preq);
-                uint32_t pt = pick_mem_type(i, preq.memoryTypeBits, preq.size);
-                if (pt == UINT32_MAX) pieces_ok = false;
-                if (pieces_ok) {
-                    VkMemoryAllocateInfo pmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-                    pmai.allocationSize = preq.size;
-                    pmai.memoryTypeIndex = pt;
-                    VkResult par = vkAllocateMemory(i.dev, &pmai, nullptr, &pb->mem);
-                    if (par == VK_SUCCESS)
-                        par = vkBindBufferMemory(i.dev, pb->buf, pb->mem, 0);
-                    if (par == VK_SUCCESS) {
-                        pb->alloc_size = preq.size;
-                        pb->mem_type = pt;
-                        uint32_t ph = i.mem_props.memoryTypes[pt].heapIndex;
-                        if (ph < i.heap_used.size()) i.heap_used[ph] += preq.size;
-                        if (vkMapMemory(i.dev, pb->mem, 0, plen, 0, &pb->mapped) != VK_SUCCESS)
-                            pieces_ok = false;
-                    } else {
-                        pieces_ok = false;
+                uint32_t pt = UINT32_MAX;
+                bool pbound_ = false;
+                for (;;) {
+                    pt = pick_mem_type(i, preq.memoryTypeBits, preq.size);
+                    if (pt != UINT32_MAX) {
+                        VkMemoryAllocateInfo pmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                        pmai.allocationSize = preq.size;
+                        pmai.memoryTypeIndex = pt;
+                        VkResult par =
+                            vkAllocateMemory(i.dev, &pmai, nullptr, &pb->mem);
+                        if (par == VK_SUCCESS)
+                            par = vkBindBufferMemory(i.dev, pb->buf, pb->mem, 0);
+                        if (par == VK_SUCCESS &&
+                            vkMapMemory(i.dev, pb->mem, 0, plen, 0,
+                                        &pb->mapped) == VK_SUCCESS) {
+                            pb->alloc_size = preq.size;
+                            pb->mem_type = pt;
+                            uint32_t ph = i.mem_props.memoryTypes[pt].heapIndex;
+                            if (ph < i.heap_used.size())
+                                i.heap_used[ph] += preq.size;
+                            pbound_ = true;
+                            break;
+                        }
+                        if (pb->mem) {
+                            vkFreeMemory(i.dev, pb->mem, nullptr);
+                            pb->mem = VK_NULL_HANDLE;
+                        }
                     }
+                    if (std::chrono::steady_clock::now() >= drain_deadline_)
+                        break;
+                    std::fprintf(stderr,
+                                 "strata-vk: piece %llu/%llu (%llu MiB): GTT"
+                                 " busy, drain-waiting\n",
+                                 (unsigned long long)(pc + 1),
+                                 (unsigned long long)n_pieces,
+                                 (unsigned long long)(plen >> 20));
+                    std::fflush(stderr);
+                    sleep(4);
+                    for (uint32_t hb_ = 0;
+                         hb_ < i.heap_budget.size() &&
+                         hb_ < i.mem_props.memoryHeapCount; ++hb_)
+                        i.heap_budget[hb_] =
+                            i.mem_props.memoryHeaps[hb_].size;
                 }
+                if (!pbound_) pieces_ok = false;
                 if (!pieces_ok) {
                     if (pb->mem) vkFreeMemory(i.dev, pb->mem, nullptr);
                     vkDestroyBuffer(i.dev, pb->buf, nullptr);
@@ -1332,11 +1363,11 @@ staged:
                     // drain-retry like Context::alloc does before giving up.
                     VkResult har = VK_ERROR_OUT_OF_DEVICE_MEMORY;
                     bool bound_ = false;
-                    for (int drain_ = 0; drain_ < 5 && !bound_; ++drain_) {
+                    for (int drain_ = 0; drain_ < 30 && !bound_; ++drain_) {
                         if (drain_ > 0) {
                             std::fprintf(stderr,
                                          "strata-vk: dl-wrap host chunk %llu bytes:"
-                                         " GTT busy, drain retry %d/5\n",
+                                         " GTT busy, drain retry %d/30\n",
                                          (unsigned long long)req.size, drain_);
                             std::fflush(stderr);
                             sleep(4);
