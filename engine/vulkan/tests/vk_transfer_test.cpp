@@ -21,8 +21,10 @@ int main() {
     for (size_t i = 0; i < len; ++i) src[i] = (uint8_t)(i * 131 + 7);
     ctx.reserve_transfer(4096);  // smaller than len, so the write also takes the per-call stage
     ctx.transfer({vk::Context::write(a, at, src.data(), len)});
-    ctx.transfer({vk::Context::copy(b, at + 8, a, at, len),
-                  vk::Context::zero(b, at + 8 + 4096, 4096)});
+    // Separate calls: the zero range sits inside the copy destination, and ops
+    // in one transfer() call must not overlap (the contract in vk_rt.h).
+    ctx.transfer({vk::Context::copy(b, at + 8, a, at, len)});
+    ctx.transfer({vk::Context::zero(b, at + 8 + 4096, 4096)});
     ctx.transfer({vk::Context::read(b, at + 8, got.data(), len),
                   vk::Context::read(b, 0, head.data(), head.size())});
 
