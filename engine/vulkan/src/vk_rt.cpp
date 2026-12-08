@@ -846,6 +846,33 @@ Buffer Context::alloc(size_t bytes) {
                 delete sb;
             }
             delete top;
+            std::fprintf(stderr,
+                         "strata-vk: piece tier %u (piece %llu MiB) refused, pieces %zu/%llu\n",
+                         tier,
+                         (unsigned long long)(piece_cap >> 20),
+                         r2.chunks ? r2.chunks->size() : (size_t)0,
+                         (unsigned long long)n_pieces);
+
+        // Telemetry (w7S): live heap state on every host-side tier failure.
+        {
+            std::fprintf(stderr, "strata-vk: heaps at refusal:");
+            for (uint32_t hb_ = 0; hb_ < i.mem_props.memoryHeapCount; ++hb_) {
+                uint32_t fl_ = 0;
+                for (uint32_t mt_ = 0; mt_ < i.mem_props.memoryTypeCount; ++mt_)
+                    if (i.mem_props.memoryTypes[mt_].heapIndex == hb_)
+                        fl_ |= i.mem_props.memoryTypes[mt_].propertyFlags;
+                std::fprintf(stderr,
+                             " heap%u used=%llu budget=%llu flags=0x%x",
+                             hb_,
+                             hb_ < i.heap_used.size()
+                                 ? (unsigned long long)i.heap_used[hb_] : 0ull,
+                             hb_ < i.heap_budget.size()
+                                 ? (unsigned long long)i.heap_budget[hb_] : 0ull,
+                             fl_);
+            }
+            std::fprintf(stderr, "\n");
+            std::fflush(stderr);
+        }
         }
         // GTT pressure from a just-exited process drains within seconds; a
         // multi-GiB HOST_VISIBLE placement (a weights mirror) is worth a
@@ -1298,12 +1325,64 @@ staged:
                     VkMemoryAllocateInfo hmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
                     hmai.allocationSize = req.size;
                     hmai.memoryTypeIndex = t;
-                    VkResult har = vkAllocateMemory(i.dev, &hmai, nullptr, &b->mem);
-                    if (har != VK_SUCCESS ||
-                        vkBindBufferMemory(i.dev, b->buf, b->mem, 0) != VK_SUCCESS) {
+                    // Transient GTT pressure (a just-exited process's host
+                    // pages still draining, or spill-pool units releasing)
+                    // refuses a big HOST_VISIBLE piece for seconds at a time;
+                    // the boundary chunk is the whole section's lifeline, so
+                    // drain-retry like Context::alloc does before giving up.
+                    VkResult har = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+                    bool bound_ = false;
+                    for (int drain_ = 0; drain_ < 5 && !bound_; ++drain_) {
+                        if (drain_ > 0) {
+                            std::fprintf(stderr,
+                                         "strata-vk: dl-wrap host chunk %llu bytes:"
+                                         " GTT busy, drain retry %d/5\n",
+                                         (unsigned long long)req.size, drain_);
+                            std::fflush(stderr);
+                            sleep(4);
+                            for (uint32_t hb_ = 0;
+                                 hb_ < i.heap_budget.size() &&
+                                 hb_ < i.mem_props.memoryHeapCount; ++hb_)
+                                i.heap_budget[hb_] =
+                                    i.mem_props.memoryHeaps[hb_].size;
+                        }
+                        har = vkAllocateMemory(i.dev, &hmai, nullptr, &b->mem);
+                        if (har == VK_SUCCESS &&
+                            vkBindBufferMemory(i.dev, b->buf, b->mem, 0) ==
+                                VK_SUCCESS) {
+                            bound_ = true;
+                            break;
+                        }
+                        if (b->mem) {
+                            vkFreeMemory(i.dev, b->mem, nullptr);
+                            b->mem = VK_NULL_HANDLE;
+                        }
+                    }
+                    if (!bound_) {
                         std::fprintf(stderr,
                                      "strata-vk: dl-wrap chunk host placement FAILED ar=%d type=%u req=%llu\n",
                                      (int)har, t, (unsigned long long)req.size);
+
+        // Telemetry (w7S): live heap state on every host-side tier failure.
+        {
+            std::fprintf(stderr, "strata-vk: heaps at refusal:");
+            for (uint32_t hb_ = 0; hb_ < i.mem_props.memoryHeapCount; ++hb_) {
+                uint32_t fl_ = 0;
+                for (uint32_t mt_ = 0; mt_ < i.mem_props.memoryTypeCount; ++mt_)
+                    if (i.mem_props.memoryTypes[mt_].heapIndex == hb_)
+                        fl_ |= i.mem_props.memoryTypes[mt_].propertyFlags;
+                std::fprintf(stderr,
+                             " heap%u used=%llu budget=%llu flags=0x%x",
+                             hb_,
+                             hb_ < i.heap_used.size()
+                                 ? (unsigned long long)i.heap_used[hb_] : 0ull,
+                             hb_ < i.heap_budget.size()
+                                 ? (unsigned long long)i.heap_budget[hb_] : 0ull,
+                             fl_);
+            }
+            std::fprintf(stderr, "\n");
+            std::fflush(stderr);
+        }
                         std::fflush(stderr);
                         if (b->mem) vkFreeMemory(i.dev, b->mem, nullptr);
                         vkDestroyBuffer(i.dev, b->buf, nullptr);
@@ -1365,6 +1444,30 @@ staged:
                                 continue;
                             }
                         }
+                        std::fprintf(stderr,
+                                     "strata-vk: dl-wrap host fallback exhausted req=%llu\n",
+                                     (unsigned long long)req.size);
+
+        // Telemetry (w7S): live heap state on every host-side tier failure.
+        {
+            std::fprintf(stderr, "strata-vk: heaps at refusal:");
+            for (uint32_t hb_ = 0; hb_ < i.mem_props.memoryHeapCount; ++hb_) {
+                uint32_t fl_ = 0;
+                for (uint32_t mt_ = 0; mt_ < i.mem_props.memoryTypeCount; ++mt_)
+                    if (i.mem_props.memoryTypes[mt_].heapIndex == hb_)
+                        fl_ |= i.mem_props.memoryTypes[mt_].propertyFlags;
+                std::fprintf(stderr,
+                             " heap%u used=%llu budget=%llu flags=0x%x",
+                             hb_,
+                             hb_ < i.heap_used.size()
+                                 ? (unsigned long long)i.heap_used[hb_] : 0ull,
+                             hb_ < i.heap_budget.size()
+                                 ? (unsigned long long)i.heap_budget[hb_] : 0ull,
+                             fl_);
+            }
+            std::fprintf(stderr, "\n");
+            std::fflush(stderr);
+        }
                         if (b->mem) vkFreeMemory(i.dev, b->mem, nullptr);
                         vkDestroyBuffer(i.dev, b->buf, nullptr);
                         delete b;
