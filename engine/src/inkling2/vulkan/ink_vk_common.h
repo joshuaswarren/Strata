@@ -828,6 +828,15 @@ struct InkVulkanModel {
                 tdst[1024 * 16 + r] = (__fp16)0.0f;
             }
         }
+
+        // Decode kernels read these every layer; on a dGPU host RAM sits behind PCIe.
+        // alloc_device falls back to host memory on UMA, where the copy is a memcpy.
+        for (vk::Buffer* b : {&msg_queries_buf, &static_sconv_buf, &rel_proj_pad_buf, &rel_proj_t_f16_buf}) {
+            vk::Buffer dev = cx.alloc_device(b->bytes);
+            cx.transfer({vk::Context::copy(dev, 0, *b, 0, b->bytes)});
+            cx.free(*b);
+            *b = dev;
+        }
     }
 
     // Touch mapped pages in parallel so first decode doesn't stall on cold page faults
