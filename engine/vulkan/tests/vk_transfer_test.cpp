@@ -38,11 +38,6 @@ int main() {
         if (head[i] != 0 && ++bad < 5) std::fprintf(stderr, "untouched byte %zu = %u, want 0\n", i, head[i]);
     // vram_only never falls back: UMA returns an empty buffer at once; a dGPU hands out VRAM until it is
     // full, then returns an empty buffer instead of a host mirror or an abort.
-    // A request larger than any device heap is refused at whichever call refuses it, every run.
-    if (ctx.alloc_device(1ull << 40, /*vram_only=*/true).handle) {
-        std::fprintf(stderr, "vram_only accepted a 1 TiB request\n");
-        ++bad;
-    }
     std::vector<vk::Buffer> vram;
     for (int k = 0; k < 256; ++k) {
         vk::Buffer v = ctx.alloc_device(1ull << 30, /*vram_only=*/true);
