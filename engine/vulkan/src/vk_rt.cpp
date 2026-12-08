@@ -1136,6 +1136,12 @@ staged:
             };
             bool ok = true;
             bool retry_smaller = false;
+            // The byte offset where DEVICE_LOCAL ran out: every chunk at or
+            // past it places in the HOST_VISIBLE heap, in this grid and in
+            // any smaller retry, so the VRAM overflow lands in GTT on
+            // purpose instead of tripping the whole-section mirror (a
+            // >2 GiB single GTT BO that cannot place on this stack).
+            uint64_t host_from_off = ~0ull;
             for (uint64_t c = 0; c < n_chunks && ok; ++c) {
                 const uint64_t coff = c * cap;
                 const uint64_t clen = std::min<uint64_t>(
@@ -1159,7 +1165,9 @@ staged:
                 }
                 VkMemoryRequirements req;
                 vkGetBufferMemoryRequirements(i.dev, b->buf, &req);
-                uint32_t t = pick_dl_mem_type(i, req.memoryTypeBits, req.size);
+                uint32_t t = (host_from_off != ~0ull && coff >= host_from_off)
+                    ? UINT32_MAX
+                    : pick_dl_mem_type(i, req.memoryTypeBits, req.size);
                 if (t == UINT32_MAX) {
                     // Reserve boundary: the remaining VRAM watermark cannot
                     // take another DEVICE_LOCAL chunk. Place this chunk in the
@@ -1169,8 +1177,11 @@ staged:
                     // fell back to a whole-section host mirror, which on this
                     // stack is impossible (>2 GiB single GTT BO, RADV
                     // GFX1201) and aborted the load 2 runs in 8.
+                    if (host_from_off == ~0ull) host_from_off = coff;
                     t = pick_mem_type(i, req.memoryTypeBits, req.size);
                     if (t == UINT32_MAX) {
+                        // GTT full for this piece too: shrink the grid; the
+                        // marker keeps the overflow on the host side.
                         retry_smaller = true;
                         break;
                     }
@@ -1219,10 +1230,11 @@ staged:
                                      (unsigned long long)req.size);
                         std::fflush(stderr);
                         if (b->mem) vkFreeMemory(i.dev, b->mem, nullptr);
+                        if (host_from_off == ~0ull) host_from_off = coff;
                         // Reserve boundary reached mid-grid: place this chunk
                         // in the HOST_VISIBLE heap instead of failing the
-                        // section (whose whole-section mirror fallback is a
-                        // >2 GiB single GTT BO and cannot place here).
+                        // section; a GTT refusal here shrinks the grid with
+                        // the marker kept.
                         uint32_t ht = pick_mem_type(i, req.memoryTypeBits, req.size);
                         if (ht != UINT32_MAX) {
                             VkMemoryAllocateInfo hmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
@@ -1245,7 +1257,9 @@ staged:
                         }
                         if (b->mem) vkFreeMemory(i.dev, b->mem, nullptr);
                         vkDestroyBuffer(i.dev, b->buf, nullptr);
-                        delete b; ok = false; break;
+                        delete b;
+                        retry_smaller = true;
+                        break;
                     }
                     b->alloc_size = req.size;
                     b->mem_type = t;
