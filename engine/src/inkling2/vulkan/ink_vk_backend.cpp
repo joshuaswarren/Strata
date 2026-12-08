@@ -240,7 +240,7 @@ public:
     }
 
     bool supports_candidates() const noexcept override {
-        return runner_.m5.active && runner_.m5.use_candidates;
+        return runner_.use_candidates;
     }
 
     bool prefers_candidate_rows() const noexcept override {
@@ -975,6 +975,28 @@ public:
             if (!std::isfinite(v)) { err = "vulkan selfcheck produced non-finite logits"; return false; }
         }
         runner_.reset_slot(0);
+        if (supports_candidates()) {
+            // The candidate rows must be the 128 best of these logits, larger logit first and the smaller id first on
+            // equal logits, with the very same floats.
+            CandRows cand;
+            if (!forward_batch_cand(b, cand, err)) return false;
+            runner_.reset_slot(0);
+            std::vector<int32_t> ref(lg.size());
+            for (size_t i = 0; i < ref.size(); ++i) ref[i] = (int32_t)i;
+            const int K = cand.k;
+            std::partial_sort(ref.begin(), ref.begin() + K, ref.end(), [&](int32_t a, int32_t z) {
+                return lg[(size_t)a] > lg[(size_t)z] || (lg[(size_t)a] == lg[(size_t)z] && a < z);
+            });
+            if (cand.rows != 1 || (int)cand.idx.size() < K || (int)cand.val.size() < K || cand.finite.empty() || !cand.finite[0])
+                { err = "vulkan selfcheck: malformed candidate row"; return false; }
+            for (int j = 0; j < K; ++j) {
+                if (cand.idx[(size_t)j] != ref[(size_t)j] || cand.val[(size_t)j] != lg[(size_t)ref[(size_t)j]]) {
+                    err = "vulkan selfcheck: candidate " + std::to_string(j) + " is id " + std::to_string(cand.idx[(size_t)j]) +
+                          ", logits say id " + std::to_string(ref[(size_t)j]);
+                    return false;
+                }
+            }
+        }
         return true;
     }
 
