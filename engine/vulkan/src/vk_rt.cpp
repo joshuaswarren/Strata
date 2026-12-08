@@ -584,6 +584,30 @@ static void init_spill_pool(auto& i) {
     std::fflush(stderr);
 }
 
+// STRATA_VK_TIME_GRAPH=1: per-dispatch GPU timestamp attribution, totaled by
+// pipeline name over the process and printed at exit. Timestamp queries land
+// around each dispatch in run_graph; the fence wait already covers readback.
+static std::unordered_map<std::string, double> g_dispatch_ns;
+static std::unordered_map<std::string, uint64_t> g_dispatch_n;
+static bool g_time_graph_reg = false;
+static void dump_dispatch_times() {
+    if (g_dispatch_ns.empty()) return;
+    std::vector<std::pair<std::string, double>> rows(g_dispatch_ns.begin(),
+                                                     g_dispatch_ns.end());
+    std::sort(rows.begin(), rows.end(),
+              [](const auto& a, const auto& b) { return a.second > b.second; });
+    double tot = 0;
+    for (auto& r : rows) tot += r.second;
+    std::fprintf(stderr,
+                 "strata-vk: dispatch GPU time by kernel (total %.1f ms):\n",
+                 tot / 1e6);
+    for (size_t r = 0; r < rows.size() && r < 30; ++r)
+        std::fprintf(stderr, "  %8.1f ms %5.1f%%  n=%-7llu %s\n",
+                     rows[r].second / 1e6, 100.0 * rows[r].second / tot,
+                     (unsigned long long)g_dispatch_n[rows[r].first],
+                     rows[r].first.c_str());
+}
+
 Buffer Context::alloc(size_t bytes) {
     DrainBudget drain;
     return alloc(bytes, drain);
@@ -2161,6 +2185,22 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(cb, &bi);
 
+    // STRATA_VK_TIME_GRAPH: a timestamp before each dispatch plus one after
+    // the last; durations attribute to the pipeline name after the fence.
+    const bool time_graph = std::getenv("STRATA_VK_TIME_GRAPH") != nullptr;
+    VkQueryPool qpool = VK_NULL_HANDLE;
+    if (time_graph) {
+        VkQueryPoolCreateInfo qpi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qpi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qpi.queryCount = (uint32_t)count + 1;
+        vk_check(vkCreateQueryPool(i.dev, &qpi, nullptr, &qpool), "query pool");
+        vkCmdResetQueryPool(cb, qpool, 0, qpi.queryCount);
+        if (!g_time_graph_reg) {
+            g_time_graph_reg = true;
+            std::atexit(dump_dispatch_times);
+        }
+    }
+
     // Descriptor pool sized for this tape: one set per dispatch, up to
     // 4 descriptors per declared binding (sec4[4] chunk select).
     VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (uint32_t)count * 64};
@@ -2297,11 +2337,17 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
                     vkCmdFillBuffer(cb, bi->buf, 0, 16, 0xDEADBEEF);
                 }
         }
+        if (time_graph)
+            vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qpool,
+                                (uint32_t)k);
         if (d.indirect)
             vkCmdDispatchIndirect(cb, ((BufferImpl*)d.indirect->handle)->buf, d.ind_off);
         else
             vkCmdDispatch(cb, d.grid[0], d.grid[1], d.grid[2]);
     }
+    if (time_graph)
+        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool,
+                            (uint32_t)count);
     vkEndCommandBuffer(cb);
 
     VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
@@ -2314,6 +2360,20 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
     vkQueueSubmit(i.queue, 1, &si, fence);
     vkWaitForFences(i.dev, 1, &fence, VK_TRUE, UINT64_MAX);
     double gpu = now_s() - t0;  // wall-time stand-in until timestamp queries land
+    if (time_graph) {
+        std::vector<uint64_t> ts(count + 1, 0);
+        vkGetQueryPoolResults(i.dev, qpool, 0, (uint32_t)ts.size(),
+                              ts.size() * sizeof(uint64_t), ts.data(),
+                              sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+        const double period = i.props.limits.timestampPeriod;
+        for (size_t k = 0; k < count; ++k) {
+            const std::string nm =
+                ds[k].p ? ds[k].p->name : std::string("(null)");
+            g_dispatch_ns[nm] += (double)(ts[k + 1] - ts[k]) * period;
+            g_dispatch_n[nm] += 1;
+        }
+        vkDestroyQueryPool(i.dev, qpool, nullptr);
+    }
     vkDestroyFence(i.dev, fence, nullptr);
     vkFreeCommandBuffers(i.dev, i.pool, 1, &cb);
     vkDestroyDescriptorPool(i.dev, dpool, nullptr);
