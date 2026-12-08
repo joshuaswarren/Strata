@@ -321,8 +321,9 @@ struct InkVulkanRunner {
         p_lin_bf16_mm8 = cx->pipeline(lib_codecs, "ink_linear_bf16_mm8");
         p_lin_bf16_mm  = cx->pipeline(lib_codecs, "ink_linear_bf16_mm");
         p_lin_q8_mv1   = cx->pipeline(lib_codecs, "ink_linear_q8row_mv1");
-        // RADV binds the INK_Q8ROW_VEC build (+3-4% RX 9070; ~0.5% slower on Borealis). No-shaderc
-        // builds load the same <stem>.spv for both libraries and so run the scalar kernel everywhere.
+        // RADV binds the INK_Q8ROW_VEC build (+3-4% RX 9070; ~0.5% slower on Borealis). The vec kernel
+        // self-guards: K%4!=0 rows take its in-kernel scalar fallback, so no dispatch-side K check is
+        // needed. No-shaderc builds load the same <stem>.spv for both libraries = scalar everywhere.
         p_lin_q8_mv    = is_radv ? cx->pipeline(lib_q8vec, "ink_linear_q8row_mv")
                                  : cx->pipeline(lib_codecs, "ink_linear_q8row_mv");
         p_lin_q8_mm8   = cx->pipeline(lib_codecs, "ink_linear_q8row_mm8");
