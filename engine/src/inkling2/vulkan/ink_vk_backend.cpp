@@ -123,6 +123,10 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
     if (lib_ops < 0) { err = "ops GLSL: " + err; return false; }
     lib_codecs = build(kCodecs, (int)(sizeof(kCodecs) / sizeof(kCodecs[0])), common_src);
     if (lib_codecs < 0) { err = "codecs GLSL: " + err; return false; }
+    // RADV-bound variant of the q8row mv kernel (INK_Q8ROW_VEC prelude; see ink_vk_runner.h).
+    static const char* kQ8Vec[] = { "ink_linear_q8row_mv" };
+    lib_q8vec = build(kQ8Vec, 1, common_src + "\n#define INK_Q8ROW_VEC 1\n");
+    if (lib_q8vec < 0) { err = "q8vec GLSL: " + err; return false; }
     lib_moe = build(kMoe, (int)(sizeof(kMoe) / sizeof(kMoe[0])), common_src + "\n" + moe_src);
     if (lib_moe < 0) { err = "moe GLSL: " + err; return false; }
     // Prefill copy of the same pair with 8 tokens per weight pass (ink_moe_common.glsl, MOE_TB). Builds without
