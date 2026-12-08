@@ -2224,7 +2224,9 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
         }
         std::vector<VkWriteDescriptorSet> wrs;
         std::vector<VkDescriptorBufferInfo> infos;
-        infos.reserve(64);  // keep pointer-stable for wrs
+        // pBufferInfo pointers are patched in after the fill loop (infos can
+        // reallocate; sec4[64] alone outgrows the old reserve(64)).
+        std::vector<size_t> wr_info_base;
         size_t next_decl = 0;  // next declared binding slot (ascending)
         // Chunked wrap (>maxStorageBufferRange): pick the sub-buffer owning
         // the byte offset, rebase locally, clamp range to the sub-buffer tail.
@@ -2266,8 +2268,11 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
             const uint32_t want = p->bindings[di].second;
             const uint32_t base = (uint32_t)infos.size();
             for (uint32_t e = 0; e < want; ++e) {
-                const Buffer* src = (e == 0) ? a.buf
-                    : (e <= (uint32_t)(a.n_bufs - 1) ? a.extra[e - 1] : a.buf);
+                // BArr callers pass a contiguous Buffer array (extra[] kept for
+                // ABI-shaped callers); element e binds bs[e] so arrays larger
+                // than 4 work (sec4 flattens ~25 dl-wrap pieces).
+                const Buffer* src = (e <= (uint32_t)(a.n_bufs - 1))
+                    ? a.buf + e : a.buf;
                 const BufferImpl* bi;
                 VkDeviceSize local;
                 resolve(src, a.off, bi, local);
@@ -2281,9 +2286,12 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
             wr.dstArrayElement = 0;
             wr.descriptorCount = want;
             wr.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            wr.pBufferInfo = &infos[base];
+            wr.pBufferInfo = nullptr;
             wrs.push_back(wr);
+            wr_info_base.push_back(base);
         }
+        for (size_t q = 0; q < wrs.size(); ++q)
+            wrs[q].pBufferInfo = infos.data() + wr_info_base[q];
         size_t n_written = 0;
         {
             std::vector<char> seen(p->bindings.size(), 0);
