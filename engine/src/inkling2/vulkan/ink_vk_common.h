@@ -829,10 +829,11 @@ struct InkVulkanModel {
             }
         }
 
-        // Decode kernels read these every layer; on a dGPU host RAM sits behind PCIe.
-        // alloc_device falls back to host memory on UMA, where the copy is a memcpy.
+        // Decode kernels read these every layer; on a dGPU host RAM sits behind PCIe. The move is optional:
+        // on UMA or with VRAM full the host copy stays, since it is already shader-readable.
         for (vk::Buffer* b : {&msg_queries_buf, &static_sconv_buf, &rel_proj_pad_buf, &rel_proj_t_f16_buf}) {
-            vk::Buffer dev = cx.alloc_device(b->bytes);
+            vk::Buffer dev = cx.alloc_device(b->bytes, /*vram_only=*/true);
+            if (!dev.handle) continue;
             cx.transfer({vk::Context::copy(dev, 0, *b, 0, b->bytes)});
             cx.free(*b);
             *b = dev;

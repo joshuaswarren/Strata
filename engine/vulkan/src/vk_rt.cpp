@@ -763,9 +763,10 @@ Buffer Context::alloc(size_t bytes) {
 // DEVICE_LOCAL buffer for GPU-only data (KV, scratch, workspace). Zeroed via
 // vkCmdFillBuffer on the device queue; .ptr is null — callers must not touch it.
 // On UMA-only devices (no pure DEVICE_LOCAL heap) falls back to alloc().
-Buffer Context::alloc_device(size_t bytes) {
+// vram_only: no fallback; returns an empty Buffer (null handle) on UMA or when VRAM is full.
+Buffer Context::alloc_device(size_t bytes, bool vram_only) {
     Impl& i = *impl_;
-    if (!has_pure_device_local(i)) return alloc(bytes);
+    if (!has_pure_device_local(i)) return vram_only ? Buffer{} : alloc(bytes);
 
     BufferImpl* b = new BufferImpl;
     b->size = bytes;
@@ -795,6 +796,11 @@ Buffer Context::alloc_device(size_t bytes) {
         if (hidx < i.heap_budget.size() &&
             req.size > i.heap_budget[hidx] - i.heap_used[hidx])
             i.heap_budget[hidx] = i.heap_used[hidx];
+    }
+    if ((type == UINT32_MAX || ar != VK_SUCCESS) && vram_only) {
+        vkDestroyBuffer(i.dev, b->buf, nullptr);
+        delete b;
+        return Buffer{};
     }
     if (type == UINT32_MAX || ar != VK_SUCCESS) {
         // VRAM exhausted: mirror in host memory (GPU reads via the GGTT sysmem
