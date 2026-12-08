@@ -678,8 +678,8 @@ struct InkVulkanRunner {
         use_candidates = (m5.active && m5.use_candidates) || b_logits.ptr == nullptr;
         if (use_candidates) {
             auto al = [&](size_t nb) { return m5.use_untracked_scratch ? cx->alloc_untracked(nb) : cx->alloc(nb); };
-            b_top128_part_id  = cx->alloc_device(64ul * 16ul * 32ul * sizeof(int32_t));
-            b_top128_part_val = cx->alloc_device(64ul * 16ul * 32ul * sizeof(float));
+            b_top128_part_id  = cx->alloc_device(64ul * 16ul * 128ul * sizeof(int32_t));
+            b_top128_part_val = cx->alloc_device(64ul * 16ul * 128ul * sizeof(float));
             b_top128_part_fin = cx->alloc_device(64ul * 16ul);
             b_top128_id       = al(64ul * 128ul * sizeof(int32_t));
             b_top128_val      = al(64ul * 128ul * sizeof(float));
