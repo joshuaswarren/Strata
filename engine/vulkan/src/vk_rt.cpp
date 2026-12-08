@@ -777,7 +777,13 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                 VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    vk_check(vkCreateBuffer(i.dev, &bci, nullptr, &b->buf), "alloc_device vkCreateBuffer");
+    const auto oom = [](VkResult r) { return r == VK_ERROR_OUT_OF_HOST_MEMORY || r == VK_ERROR_OUT_OF_DEVICE_MEMORY; };
+    const VkResult cr = vkCreateBuffer(i.dev, &bci, nullptr, &b->buf);
+    if (vram_only && oom(cr)) {
+        delete b;
+        return Buffer{};
+    }
+    vk_check(cr, "alloc_device vkCreateBuffer");
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(i.dev, b->buf, &req);
     uint32_t type = UINT32_MAX;
@@ -941,7 +947,14 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
         delete top;
         fatal("memory", "device-local heap exhausted and host mirror refused");
     }
-    vk_check(vkBindBufferMemory(i.dev, b->buf, b->mem, 0), "alloc_device bind");
+    const VkResult br = vkBindBufferMemory(i.dev, b->buf, b->mem, 0);
+    if (vram_only && oom(br)) {
+        vkFreeMemory(i.dev, b->mem, nullptr);
+        vkDestroyBuffer(i.dev, b->buf, nullptr);
+        delete b;
+        return Buffer{};
+    }
+    vk_check(br, "alloc_device bind");
     b->alloc_size = req.size;
     b->mem_type = type;
     {
