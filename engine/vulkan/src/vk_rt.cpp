@@ -844,9 +844,7 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
                         i.heap_budget[hb_] =
                             i.mem_props.memoryHeaps[hb_].size;
                 }
-                if (pbound_)
-                    drain.progress();
-                else
+                if (!pbound_)
                     pieces_ok = false;
                 if (!pieces_ok) {
                     if (pb->mem) vkFreeMemory(i.dev, pb->mem, nullptr);
@@ -860,6 +858,10 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
                 r2.chunks->push_back(pb);
             }
             if (pieces_ok && r2.chunks->size() == (size_t)n_pieces) {
+                // Committed progress only: a kept tier clears the drain
+                // window. Rolled-back tiers above never touch it, so the
+                // 120 s budget bounds the whole call tree.
+                drain.progress();
                 allocated_ += bytes;
                 std::fprintf(stderr,
                              "strata-vk: alloc %llu bytes as %llu mapped pieces of %llu MiB\n",
