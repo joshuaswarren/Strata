@@ -10,6 +10,9 @@
 
 #include <algorithm>
 #include <chrono>
+#if defined(__GLIBC__)
+#include <execinfo.h>
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -607,6 +610,7 @@ Buffer Context::alloc(size_t bytes) {
         bytes > (32ull << 20)) {
         if (b->buf) { vkDestroyBuffer(i.dev, b->buf, nullptr); b->buf = VK_NULL_HANDLE; }
         delete b;
+        b = nullptr;
         // Small-BO-cap fallback (ANV small-BAR ~800MiB single-BO limit): back the
         // buffer with a contiguous host region and import <=cap-sized chunks.
         // .ptr stays contiguous for callers; bindings resolve through chunks[].
@@ -733,6 +737,34 @@ Buffer Context::alloc(size_t bytes) {
                          (unsigned)i.mem_props.memoryTypes[t].heapIndex,
                          (unsigned)i.mem_props.memoryTypes[t].propertyFlags);
         std::fprintf(stderr, "\n");
+        // GTT pressure from a just-exited process drains within seconds; a
+        // multi-GiB HOST_VISIBLE placement (a weights mirror) is worth a
+        // bounded wait instead of aborting the whole load. Observed on RADV
+        // GFX1201: the request arrived while the previous bench process's GTT
+        // pages were still draining, 2 of 8 runs aborted.
+        if (bytes >= (512ull << 20)) {
+            static thread_local int depth = 0;
+            if (depth < 10) {
+                ++depth;
+                std::fprintf(stderr,
+                             "strata-vk: alloc %llu bytes: host-visible heap busy,"
+                             " retrying after a 4 s drain (%d/10)\n",
+                             (unsigned long long)bytes, depth);
+#if defined(__GLIBC__)
+                if (depth == 1) {
+                    void* frames[16];
+                    const int n = backtrace(frames, 16);
+                    std::fflush(stderr);
+                    backtrace_symbols_fd(frames, n, STDERR_FILENO);
+                }
+#endif
+                std::fflush(stderr);
+                sleep(4);
+                Buffer r = alloc(bytes);
+                --depth;
+                return r;
+            }
+        }
         fatal("memory", "no HOST_VISIBLE|HOST_COHERENT memory type with a big enough heap");
     }
     vk_check(vkBindBufferMemory(i.dev, b->buf, b->mem, 0), "vkBindBufferMemory");
@@ -1124,13 +1156,48 @@ staged:
                 vkGetBufferMemoryRequirements(i.dev, b->buf, &req);
                 uint32_t t = pick_dl_mem_type(i, req.memoryTypeBits, req.size);
                 if (t == UINT32_MAX) {
-                    // Reserve boundary: this grid is too coarse for the
-                    // remaining watermark room. Retry the whole section on a
-                    // smaller chunk grid — every chunk must stay a single
-                    // legal allocation (non-sparse buffers cannot multi-bind
-                    // disjoint memory).
-                    retry_smaller = true;
-                    break;
+                    // Reserve boundary: the remaining VRAM watermark cannot
+                    // take another DEVICE_LOCAL chunk. Place this chunk in the
+                    // HOST_VISIBLE heap instead: still one legal allocation,
+                    // host mapped and filled by a plain copy (no staging
+                    // upload). The old path retried the grid smaller and then
+                    // fell back to a whole-section host mirror, which on this
+                    // stack is impossible (>2 GiB single GTT BO, RADV
+                    // GFX1201) and aborted the load 2 runs in 8.
+                    t = pick_mem_type(i, req.memoryTypeBits, req.size);
+                    if (t == UINT32_MAX) {
+                        retry_smaller = true;
+                        break;
+                    }
+                    VkMemoryAllocateInfo hmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                    hmai.allocationSize = req.size;
+                    hmai.memoryTypeIndex = t;
+                    VkResult har = vkAllocateMemory(i.dev, &hmai, nullptr, &b->mem);
+                    if (har != VK_SUCCESS ||
+                        vkBindBufferMemory(i.dev, b->buf, b->mem, 0) != VK_SUCCESS) {
+                        std::fprintf(stderr,
+                                     "strata-vk: dl-wrap chunk host placement FAILED ar=%d type=%u req=%llu\n",
+                                     (int)har, t, (unsigned long long)req.size);
+                        std::fflush(stderr);
+                        if (b->mem) vkFreeMemory(i.dev, b->mem, nullptr);
+                        vkDestroyBuffer(i.dev, b->buf, nullptr);
+                        delete b;
+                        ok = false;
+                        break;
+                    }
+                    b->alloc_size = req.size;
+                    b->mem_type = t;
+                    {
+                        uint32_t h = i.mem_props.memoryTypes[t].heapIndex;
+                        if (h < i.heap_used.size()) i.heap_used[h] += req.size;
+                    }
+                    vk_check(vkMapMemory(i.dev, b->mem, 0, clen, 0, &b->mapped),
+                             "vkMapMemory");
+                    std::memcpy(b->mapped, cp, clen);
+                    top->subs.push_back(b);
+                    impl_->bufs.push_back(b);
+                    r.chunks->push_back(b);
+                    continue;
                 } else {
                     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
                     mai.allocationSize = req.size;
