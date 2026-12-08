@@ -2009,7 +2009,7 @@ struct InkVulkanRunner {
                         aa.scale = 1.0f / std::sqrt((float)c.head_dim);
                         int max_p = 0;
                         for (int m = 0; m < M; ++m) if (step.pos[m] > max_p) max_p = step.pos[m];
-                        const int splitk_min_p = is_apple10 ? 64 : 256;
+                        const int splitk_min_p = (is_apple10 || cx->device_name().find("GFX1201") != std::string::npos) ? 64 : 256;
                         if (M <= 32 && max_p >= splitk_min_p) {
                             vk::Dispatch d1;
                             d1.p = kv_is_fp8 ? &p_relpos_gqa_splitk_fp8 : &p_relpos_gqa_splitk;
