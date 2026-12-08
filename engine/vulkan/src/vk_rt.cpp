@@ -737,6 +737,116 @@ Buffer Context::alloc(size_t bytes) {
                          (unsigned)i.mem_props.memoryTypes[t].heapIndex,
                          (unsigned)i.mem_props.memoryTypes[t].propertyFlags);
         std::fprintf(stderr, "\n");
+        // Over-limit HOST_VISIBLE request: single BOs over about 2 GiB cannot
+        // place in GTT on this stack (kernel per-BO cap, RADV GFX1201) and
+        // host import is broken, so serve the bytes as mapped pieces bound
+        // whole - the same chunks[] resolution the import grid produces, but
+        // with per-piece memory instead of a shared host region. Host access
+        // is per-piece through chunks[]; ->ptr stays null.
+        const VkDeviceSize hw_cap = std::min<VkDeviceSize>(
+            1536ull << 20, i.max_storage_range ? (VkDeviceSize)i.max_storage_range : ~(VkDeviceSize)0);
+        for (unsigned tier = 0; hw_cap >= (8ull << 20); ++tier) {
+            // Tiered: earlier sections' GTT-backed overflow chunks consume the
+            // host-visible heap, so a failing tier retries the whole grid on a
+            // smaller piece (the budget is re-read per tier - a refusal in one
+            // tier does not poison the next).
+            const VkDeviceSize piece_cap = std::min<VkDeviceSize>(
+                hw_cap >> (tier > 0 ? 1u * tier : 0u), hw_cap);
+            if (piece_cap < (8ull << 20)) break;
+            for (uint32_t hb = 0; hb < i.heap_budget.size() &&
+                 hb < i.mem_props.memoryHeapCount; ++hb)
+                i.heap_budget[hb] = i.mem_props.memoryHeaps[hb].size;
+            const uint64_t n_pieces =
+                (uint64_t)((bytes + piece_cap - 1) / piece_cap);
+            BufferImpl* top = new BufferImpl;
+            top->size = bytes;
+            top->mapped = nullptr;
+            Buffer r2;
+            r2.handle = top;
+            r2.ptr = nullptr;
+            r2.bytes = bytes;
+            r2.chunks = std::make_shared<std::vector<void*>>();
+            r2.stride = (size_t)piece_cap;
+            bool pieces_ok = true;
+            for (uint64_t pc = 0; pc < n_pieces && pieces_ok; ++pc) {
+                const uint64_t poff = pc * (uint64_t)piece_cap;
+                const uint64_t plen =
+                    std::min<uint64_t>(bytes - poff, (uint64_t)piece_cap);
+                BufferImpl* pb = new BufferImpl;
+                pb->size = plen;
+                VkBufferCreateInfo pbi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+                pbi.size = plen;
+                pbi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                            VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                            VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+                pbi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+                if (vkCreateBuffer(i.dev, &pbi, nullptr, &pb->buf) != VK_SUCCESS) {
+                    delete pb;
+                    pieces_ok = false;
+                    break;
+                }
+                VkMemoryRequirements preq;
+                vkGetBufferMemoryRequirements(i.dev, pb->buf, &preq);
+                uint32_t pt = pick_mem_type(i, preq.memoryTypeBits, preq.size);
+                if (pt == UINT32_MAX) pieces_ok = false;
+                if (pieces_ok) {
+                    VkMemoryAllocateInfo pmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                    pmai.allocationSize = preq.size;
+                    pmai.memoryTypeIndex = pt;
+                    VkResult par = vkAllocateMemory(i.dev, &pmai, nullptr, &pb->mem);
+                    if (par == VK_SUCCESS)
+                        par = vkBindBufferMemory(i.dev, pb->buf, pb->mem, 0);
+                    if (par == VK_SUCCESS) {
+                        pb->alloc_size = preq.size;
+                        pb->mem_type = pt;
+                        uint32_t ph = i.mem_props.memoryTypes[pt].heapIndex;
+                        if (ph < i.heap_used.size()) i.heap_used[ph] += preq.size;
+                        if (vkMapMemory(i.dev, pb->mem, 0, plen, 0, &pb->mapped) != VK_SUCCESS)
+                            pieces_ok = false;
+                    } else {
+                        pieces_ok = false;
+                    }
+                }
+                if (!pieces_ok) {
+                    if (pb->mem) vkFreeMemory(i.dev, pb->mem, nullptr);
+                    vkDestroyBuffer(i.dev, pb->buf, nullptr);
+                    delete pb;
+                    break;
+                }
+                std::memset(pb->mapped, 0, plen);
+                top->subs.push_back(pb);
+                impl_->bufs.push_back(pb);
+                r2.chunks->push_back(pb);
+            }
+            if (pieces_ok && r2.chunks->size() == (size_t)n_pieces) {
+                allocated_ += bytes;
+                std::fprintf(stderr,
+                             "strata-vk: alloc %llu bytes as %llu mapped pieces of %llu MiB\n",
+                             (unsigned long long)bytes, (unsigned long long)n_pieces,
+                             (unsigned long long)(piece_cap >> 20));
+                std::fflush(stderr);
+                return r2;
+            }
+            // this tier failed: the caps loop halves the piece size and
+            // rebuilds (partial pieces were already cleaned up above)
+            for (BufferImpl* sb : top->subs) {
+                if (sb->buf) vkDestroyBuffer(i.dev, sb->buf, nullptr);
+                if (sb->mem) vkFreeMemory(i.dev, sb->mem, nullptr);
+                if (sb->mem_type != UINT32_MAX) {
+                    uint32_t h = i.mem_props.memoryTypes[sb->mem_type].heapIndex;
+                    if (h < i.heap_used.size())
+                        i.heap_used[h] =
+                            (i.heap_used[h] > sb->alloc_size)
+                                ? i.heap_used[h] - sb->alloc_size
+                                : 0;
+                }
+                auto it = std::find(i.bufs.begin(), i.bufs.end(), sb);
+                if (it != i.bufs.end()) i.bufs.erase(it);
+                delete sb;
+            }
+            delete top;
+        }
         // GTT pressure from a just-exited process drains within seconds; a
         // multi-GiB HOST_VISIBLE placement (a weights mirror) is worth a
         // bounded wait instead of aborting the whole load. Observed on RADV
@@ -1336,6 +1446,19 @@ staged:
             }  // cap retry loop
         }
         Buffer a = alloc(bytes);
+        if (a.ptr == nullptr && a.chunks && !a.chunks->empty()) {
+            // Piece-grid result: no contiguous ptr. Fill each mapped piece
+            // from its slice of the source mapping.
+            uint64_t off = 0;
+            for (void* piece : *a.chunks) {
+                auto* pb = (BufferImpl*)piece;
+                const uint64_t take =
+                    std::min<uint64_t>(pb->size, bytes - off);
+                std::memcpy(pb->mapped, (const uint8_t*)page_aligned + off, take);
+                off += take;
+            }
+            return a;
+        }
         std::memcpy(a.ptr, page_aligned, bytes);
         return a;
     }
