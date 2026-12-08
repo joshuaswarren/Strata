@@ -575,6 +575,11 @@ static void init_spill_pool(auto& i) {
 }
 
 Buffer Context::alloc(size_t bytes) {
+    DrainBudget drain;
+    return alloc(bytes, drain);
+}
+
+Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
     Impl& i = *impl_;
     BufferImpl* b = new BufferImpl;
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -747,10 +752,10 @@ Buffer Context::alloc(size_t bytes) {
             1536ull << 20, i.max_storage_range ? (VkDeviceSize)i.max_storage_range : ~(VkDeviceSize)0);
         // A dead process's GTT residency releases through TTM over tens of
         // seconds (a multi-GiB aborted load takes minutes). The piece grid is
-        // the last resort: hold each piece open on a shared 120 s deadline
-        // while the kernel drains instead of failing the tier at once.
-        const auto drain_deadline_ =
-            std::chrono::steady_clock::now() + std::chrono::seconds(120);
+        // the last resort: hold each piece open on the shared drain budget
+        // while the kernel drains instead of failing the tier at once. The
+        // budget is threaded through every recursive alloc() retry, so the
+        // whole call tree waits out one window, not one per level.
         for (unsigned tier = 0; hw_cap >= (8ull << 20); ++tier) {
             // Tiered: earlier sections' GTT-backed overflow chunks consume the
             // host-visible heap, so a failing tier retries the whole grid on a
@@ -822,7 +827,8 @@ Buffer Context::alloc(size_t bytes) {
                             pb->mem = VK_NULL_HANDLE;
                         }
                     }
-                    if (std::chrono::steady_clock::now() >= drain_deadline_)
+                    drain.refuse();
+                    if (drain.expired())
                         break;
                     std::fprintf(stderr,
                                  "strata-vk: piece %llu/%llu (%llu MiB): GTT"
@@ -838,7 +844,10 @@ Buffer Context::alloc(size_t bytes) {
                         i.heap_budget[hb_] =
                             i.mem_props.memoryHeaps[hb_].size;
                 }
-                if (!pbound_) pieces_ok = false;
+                if (pbound_)
+                    drain.progress();
+                else
+                    pieces_ok = false;
                 if (!pieces_ok) {
                     if (pb->mem) vkFreeMemory(i.dev, pb->mem, nullptr);
                     vkDestroyBuffer(i.dev, pb->buf, nullptr);
@@ -912,7 +921,8 @@ Buffer Context::alloc(size_t bytes) {
         // pages were still draining, 2 of 8 runs aborted.
         if (bytes >= (512ull << 20)) {
             static thread_local int depth = 0;
-            if (depth < 10) {
+            drain.refuse();
+            if (depth < 10 && !drain.expired()) {
                 ++depth;
                 std::fprintf(stderr,
                              "strata-vk: alloc %llu bytes: host-visible heap busy,"
@@ -933,7 +943,7 @@ Buffer Context::alloc(size_t bytes) {
                      hb < i.mem_props.memoryHeapCount; ++hb)
                     i.heap_budget[hb] = i.mem_props.memoryHeaps[hb].size;
                 sleep(4);
-                Buffer r = alloc(bytes);
+                Buffer r = alloc(bytes, drain);
                 --depth;
                 return r;
             }
@@ -1449,7 +1459,13 @@ staged:
                                      (unsigned long long)(hh < i.heap_budget.size() ? i.heap_budget[hh] : 0),
                                      (unsigned long long)req.size);
                         std::fflush(stderr);
-                        if (b->mem) vkFreeMemory(i.dev, b->mem, nullptr);
+                        if (b->mem) {
+                            vkFreeMemory(i.dev, b->mem, nullptr);
+                            // alloc succeeded but bind failed: release clears
+                            // ownership so the HOST fallback below cannot
+                            // re-free this handle (wB4 review).
+                            b->mem = VK_NULL_HANDLE;
+                        }
                         if (host_from_off == ~0ull) host_from_off = coff;
                         // Reserve boundary reached mid-grid: place this chunk
                         // in the HOST_VISIBLE heap instead of failing the
@@ -1499,7 +1515,10 @@ staged:
             std::fprintf(stderr, "\n");
             std::fflush(stderr);
         }
-                        if (b->mem) vkFreeMemory(i.dev, b->mem, nullptr);
+                        if (b->mem) {
+                            vkFreeMemory(i.dev, b->mem, nullptr);
+                            b->mem = VK_NULL_HANDLE;
+                        }
                         vkDestroyBuffer(i.dev, b->buf, nullptr);
                         delete b;
                         retry_smaller = true;
@@ -1690,6 +1709,30 @@ void Context::transfer(const std::vector<Transfer>& ops) {
         vb = bi->buf;
         return bi->size > local ? (size_t)(bi->size - local) : 0;
     };
+    // The stage can come back as chunked mapped pieces (ptr == nullptr) when
+    // the staging alloc fell to the piece grid: copy host data through each
+    // piece's own mapping with the same index rule as `piece` (wB4 review).
+    auto stage_rw = [&](bool to_stage, size_t at, const void* host, size_t n) {
+        size_t done = 0;
+        while (done < n) {
+            uint8_t* base;
+            size_t avail = n - done;
+            if (stage.ptr) {
+                base = (uint8_t*)stage.ptr + at + done;
+            } else {
+                size_t idx = stage.stride ? (at + done) / stage.stride : 0;
+                BufferImpl* pi = (BufferImpl*)(*stage.chunks)[idx];
+                size_t local = (at + done) - idx * stage.stride;
+                base = (uint8_t*)pi->mapped + local;
+                avail = std::min(avail, (size_t)pi->size - local);
+            }
+            if (to_stage)
+                std::memcpy(base, (const uint8_t*)host + done, avail);
+            else
+                std::memcpy((uint8_t*)host + done, base, avail);
+            done += avail;
+        }
+    };
 
     VkCommandBuffer cb;
     VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -1729,7 +1772,7 @@ void Context::transfer(const std::vector<Transfer>& ops) {
             case Transfer::Zero: emit(t->dst, t->dst_off, nullptr, 0, t->n); break;
             case Transfer::Copy: emit(t->dst, t->dst_off, t->src, t->src_off, t->n); break;
             case Transfer::Write:
-                std::memcpy((uint8_t*)stage.ptr + at, t->host_src, t->n);
+                stage_rw(true, at, t->host_src, t->n);
                 emit(t->dst, t->dst_off, &stage, at, t->n);
                 at += t->n;
                 break;
@@ -1757,7 +1800,7 @@ void Context::transfer(const std::vector<Transfer>& ops) {
     vkFreeCommandBuffers(i.dev, i.pool, 1, &cb);
     at = 0;
     for (const Transfer* t : gpu) {
-        if (t->kind == Transfer::Read) std::memcpy(t->host_dst, (const uint8_t*)stage.ptr + at, t->n);
+        if (t->kind == Transfer::Read) stage_rw(false, at, t->host_dst, t->n);
         if (t->kind == Transfer::Read || t->kind == Transfer::Write) at += t->n;
     }
     if (own_stage) free(stage);
