@@ -7,6 +7,9 @@
 // Divergent per-invocation index: requires nonuniformEXT + descriptorIndexing.
 layout(set=0, binding=0) readonly buffer Sec4B { uint8_t d[]; } sec4[64];
 #define S4C(c) sec4[nonuniformEXT(c)]
+// The same pieces viewed as 32-bit words: one load per word instead of four byte loads.
+layout(set=0, binding=0) readonly buffer Sec4W { uint w[]; } sec4w[64];
+#define S4W(c) sec4w[nonuniformEXT(c)]
 // buffer(2): x_in for gu_situ, topk_w for moe_dn - same float SSBO slot.
 // Kernels refer to it via #define (x_in / topk_w) set in each .comp.
 layout(set=0, binding=2) readonly buffer B2 { float xb2[]; };
@@ -16,9 +19,15 @@ layout(set=0, binding=2) readonly buffer B2 { float xb2[]; };
 layout(set=0, binding=8) buffer B8 { float h_act[]; };
 
 #define LDU32(b, i) (uint(b[i]) | (uint(b[i + 1]) << 8) | (uint(b[i + 2]) << 16) | (uint(b[i + 3]) << 24))
-#define SEC4U32(c, i) LDU32(S4C(c).d, i)
+// Little-endian u32 at byte i of piece c: one word load when i is word-aligned, two otherwise.
+uint sec4_u32(int c, uint i) {
+    const uint q = i >> 2, s = (i & 3u) << 3;
+    const uint lo = S4W(c).w[q];
+    return s == 0u ? lo : (lo >> s) | (S4W(c).w[q + 1u] << (32u - s));
+}
+#define SEC4U32(c, i) sec4_u32(c, i)
 #define SEC4F32(c, i) uintBitsToFloat(SEC4U32(c, i))
-#define SEC4HF(c, i) unpackHalf2x16(uint(S4C(c).d[i]) | (uint(S4C(c).d[i + 1]) << 8)).x
+#define SEC4HF(c, i) unpackHalf2x16(SEC4U32(c, i) & 0xFFFFu).x
 
 // InkExpertDev fields at byte 16*e of the u8 expert buffer:
 //   body_off u64@0 (lo32 suffices, buffers < 4GB), dn_off u32@8,
