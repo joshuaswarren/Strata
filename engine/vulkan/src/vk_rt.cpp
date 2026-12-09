@@ -133,13 +133,27 @@ Context::Context() : impl_(new Impl) {
     int want = -1;
     if (const char* e = std::getenv("STRATA_VK_DEVICE")) want = std::atoi(e);
     i.phys = phys[0];
-    for (size_t pi = 0; pi < phys.size(); ++pi) {
-        if (want >= 0) { i.phys = phys[want < (int)phys.size() ? want : 0]; break; }
-        VkPhysicalDeviceProperties pr;
-        vkGetPhysicalDeviceProperties(phys[pi], &pr);
-        if (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ||
-            pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
-            { i.phys = phys[pi]; break; }
+    if (want >= 0) {
+        i.phys = phys[want < (int)phys.size() ? want : 0];
+    } else {
+        // Prefer a discrete GPU over an integrated one: on multi-ICD boxes
+        // (eGPU + asahi/aurora) enumeration order would otherwise bind the
+        // integrated device and run the whole model on it.
+        for (VkPhysicalDeviceType t :
+             {VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+              VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU}) {
+            bool got = false;
+            for (size_t pi = 0; pi < phys.size(); ++pi) {
+                VkPhysicalDeviceProperties pr;
+                vkGetPhysicalDeviceProperties(phys[pi], &pr);
+                if (pr.deviceType == t) {
+                    i.phys = phys[pi];
+                    got = true;
+                    break;
+                }
+            }
+            if (got) break;
+        }
     }
     vkGetPhysicalDeviceProperties(i.phys, &i.props);
     fprintf(stderr, "strata-vk: device %s (type %d)\n", i.props.deviceName,
