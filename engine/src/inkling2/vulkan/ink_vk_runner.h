@@ -116,7 +116,7 @@ struct InkVulkanRunner {
     InkVulkanVision vis;
 
     int lib_codecs = -1, lib_ops = -1, lib_dspark = -1, lib_vis = -1, lib_mpp = -1, lib_dflash2 = -1, lib_moe = -1,
-        lib_moe_pf = -1, lib_q8vec = -1;
+        lib_moe_pf = -1, lib_moe_d1 = -1, lib_q8vec = -1;
     M5MaxCfg m5;
     InkVulkanDFlash2 df2;
     bool use_dflash2 = false;
@@ -167,6 +167,9 @@ struct InkVulkanRunner {
     vk::Pipeline p_moe_gu_pf, p_moe_dn_pf;
     // 128 experts, top 8: an expert gets M * 8 / 128 tokens on average, so the 8-token block fills from M 128.
     static constexpr int kMoePfMinM = 128;
+    // MOE_TB 1 build of the gate/up kernel for M = 1 decode (lib_moe_d1, NVIDIA only: RTX 5060 Ti ink_moe_gu_situ -9.8%,
+    // decode +4%; the down kernel measured flat). Elsewhere it aliases p_moe_gu.
+    vk::Pipeline p_moe_gu_d1;
     vk::Pipeline p_moe_gu_sf4, p_moe_dn_sf4, p_moe_gu_mx8, p_moe_dn_mx8;
     vk::Pipeline p_moe_gu_sk2, p_moe_dn_sk2, p_moe_gu_sk3, p_moe_dn_sk3, p_moe_gu_sk4, p_moe_dn_sk4, p_moe_gu_sk5, p_moe_dn_sk5;
     vk::Pipeline p_moe_gu_mm_sf4, p_moe_dn_mm_sf4, p_moe_gu_mm_mx8, p_moe_dn_mm_mx8, p_moe_gu_mm_gen, p_moe_dn_mm_gen;
@@ -365,6 +368,7 @@ struct InkVulkanRunner {
         const bool moe_pf8 = is_apple10 || cx->device_name().find("GFX1201") != std::string::npos;
         p_moe_gu_pf     = moe_pf8 ? cx->pipeline(lib_moe_pf, "ink_moe_gu_situ") : p_moe_gu;
         p_moe_dn_pf     = moe_pf8 ? cx->pipeline(lib_moe_pf, "ink_moe_dn") : p_moe_dn;
+        p_moe_gu_d1     = lib_moe_d1 >= 0 ? cx->pipeline(lib_moe_d1, "ink_moe_gu_situ") : p_moe_gu;
         p_moe_gu_sk23   = cx->pipeline(lib_codecs, "ink_moe_gu_sk23");
         p_moe_dn_sk23   = cx->pipeline(lib_codecs, "ink_moe_dn_sk23");
         p_moe_gu_sf4    = cx->pipeline(lib_codecs, "ink_moe_gu_sf4");
@@ -2476,7 +2480,7 @@ struct InkVulkanRunner {
                     } else {
                         vk::Dispatch d;
                         // vk V1: generic situ kernel covers every codec.
-                        { d.p = M >= kMoePfMinM ? &p_moe_gu_pf : &p_moe_gu; d.ind_off = 2 * sizeof(uint32_t); }
+                        { d.p = M >= kMoePfMinM ? &p_moe_gu_pf : M == 1 ? &p_moe_gu_d1 : &p_moe_gu; d.ind_off = 2 * sizeof(uint32_t); }
                         d.tg[0] = 256; d.indirect = &b_moe_meta;
                         d.args = {vk::Arg::BArr(mod->sec4_piece_bufs.data(), (int)mod->sec4_piece_bufs.size(), 0),
                                   vk::Arg::B(mod->expert_dev_buf, ex_off), vk::Arg::B(b_mlp_in),

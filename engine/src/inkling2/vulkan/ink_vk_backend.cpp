@@ -129,14 +129,21 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
     lib_q8vec = build(kQ8Vec, 1, common_src + "\n#define INK_Q8ROW_VEC 1\n");
     if (lib_q8vec < 0) { err = "q8vec GLSL: " + err; return false; }
     // Bit-arithmetic E2M1 decode on NVIDIA only (ink_moe_common.glsl, INK_E2M1_BITS).
-    const std::string moe_defs =
-        cx->device_name().find("NVIDIA") != std::string::npos ? "\n#define INK_E2M1_BITS 1\n" : "\n";
+    const bool nvidia = cx->device_name().find("NVIDIA") != std::string::npos;
+    const std::string moe_defs = nvidia ? "\n#define INK_E2M1_BITS 1\n" : "\n";
     lib_moe = build(kMoe, (int)(sizeof(kMoe) / sizeof(kMoe[0])), common_src + moe_defs + moe_src);
     if (lib_moe < 0) { err = "moe GLSL: " + err; return false; }
     // Prefill copy of the same pair with 8 tokens per weight pass (ink_moe_common.glsl, MOE_TB). Builds without
     // shaderc load the same <stem>.spv for both libraries and so run the 4-token block everywhere.
     lib_moe_pf = build(kMoe, (int)(sizeof(kMoe) / sizeof(kMoe[0])), common_src + moe_defs + "#define MOE_TB 8\n" + moe_src);
     if (lib_moe_pf < 0) { err = "moe prefill GLSL: " + err; return false; }
+    // Decode copy of the gate/up kernel with 1 token per weight pass (MOE_TB 1, bound for M = 1 as p_moe_gu_d1).
+    // Measured faster on NVIDIA only; elsewhere p_moe_gu_d1 aliases the 4-token pipeline.
+    if (nvidia) {
+        static const char* kMoeGu[] = { "ink_moe_gu_situ" };
+        lib_moe_d1 = build(kMoeGu, 1, common_src + moe_defs + "#define MOE_TB 1\n" + moe_src);
+        if (lib_moe_d1 < 0) { err = "moe decode GLSL: " + err; return false; }
+    }
     // DSpark greedy draft set (optional - runner gates on lib_dspark >= 0).
     lib_dspark = build(kDspark, (int)(sizeof(kDspark) / sizeof(kDspark[0])), common_src);
     if (lib_dspark < 0) fprintf(stderr, "[ink_vk] dspark GLSL: %s\n", err.c_str());
