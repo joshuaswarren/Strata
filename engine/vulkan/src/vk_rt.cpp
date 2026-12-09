@@ -250,6 +250,12 @@ Context::Context() : impl_(new Impl) {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_NV};
     f12.pNext = &cm;
 #endif
+    // requiredSubgroupSize (the pin below) is valid only with this feature enabled.
+    VkPhysicalDeviceSubgroupSizeControlFeaturesEXT ssf{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT};
+    bool ssc_ext = false;
+    for (const char* h : have_exts) ssc_ext = ssc_ext || std::strcmp(h, "VK_EXT_subgroup_size_control") == 0;
+    if (ssc_ext) { ssf.pNext = f2.pNext; f2.pNext = &ssf; }
     vkGetPhysicalDeviceFeatures2(i.phys, &f2);
     // The chain now holds every feature the device offers and is enabled as is
     // (8/16-bit storage, float16/int8, descriptor indexing for the sec4[4]
@@ -350,7 +356,7 @@ Context::Context() : impl_(new Impl) {
         p2.pNext = &sg;
         vkGetPhysicalDeviceProperties2(i.phys, &p2);
         i.subgroup_size = sg.subgroupSize;
-        if (ssc.minSubgroupSize <= 32 && ssc.maxSubgroupSize >= 32)
+        if (dr == VK_SUCCESS && ssf.subgroupSizeControl && ssc.minSubgroupSize <= 32 && ssc.maxSubgroupSize >= 32)
             i.req_subgroup_size = 32;
     }
     vkGetDeviceQueue(i.dev, i.qfamily, 0, &i.queue);
