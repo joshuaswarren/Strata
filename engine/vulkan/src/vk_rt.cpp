@@ -97,6 +97,7 @@ struct Context::Impl {
     uint64_t host_import_align = 0;  // minImportedHostPointerAlignment (0 = ext absent)
     uint32_t subgroup_size = 0;      // device native subgroup size
     uint32_t req_subgroup_size = 0;  // pin to 32 when the device can select (EXT/core-1.3)
+    bool sg_size_control = false;    // subgroupSizeControl feature enabled on device
     PFN_vkGetMemoryHostPointerPropertiesEXT get_mem_host_ptr_props = nullptr;
     bool host_import_broken = false;  // a host-pointer import returned
                                       // VK_ERROR_INVALID_EXTERNAL_HANDLE: skip
@@ -289,6 +290,12 @@ Context::Context() : impl_(new Impl) {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_NV};
     f12.pNext = &cm;
 #endif
+    // requiredSubgroupSize (the pin below) is valid only with this feature enabled.
+    VkPhysicalDeviceSubgroupSizeControlFeaturesEXT sscf{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT};
+    bool ssc_ext = false;
+    for (const char* h : have_exts) ssc_ext = ssc_ext || std::strcmp(h, "VK_EXT_subgroup_size_control") == 0;
+    if (ssc_ext) { sscf.pNext = f2.pNext; f2.pNext = &sscf; }
     vkGetPhysicalDeviceFeatures2(i.phys, &f2);
     // The chain now holds every feature the device offers and is enabled as is
     // (8/16-bit storage, float16/int8, descriptor indexing for the sec4[4]
@@ -330,6 +337,9 @@ Context::Context() : impl_(new Impl) {
         i.host_import_align = emh.minImportedHostPointerAlignment;
         i.get_mem_host_ptr_props = (PFN_vkGetMemoryHostPointerPropertiesEXT)
             vkGetDeviceProcAddr(i.dev, "vkGetMemoryHostPointerPropertiesEXT");
+        i.sg_size_control = sscf.subgroupSizeControl == VK_TRUE;
+        fprintf(stderr, "strata-vk: subgroupSizeControl=%u (env STRATA_VK_W32)\n",
+                (unsigned)i.sg_size_control);
     }
     i.heap_budget.assign(i.mem_props.memoryHeapCount, 0);
     i.heap_used.assign(i.mem_props.memoryHeapCount, 0);
@@ -376,9 +386,10 @@ Context::Context() : impl_(new Impl) {
                 i.heap_budget[h] = bp.heapBudget[h];
     }
 #endif
-    // Kernels are Metal-faithful: simd_width 32 semantics everywhere. Devices
-    // that can select a subgroup size (VK_EXT_subgroup_size_control, core in
-    // 1.3) get it pinned; fixed-32 devices (asahi) match natively.
+    // Kernels are subgroup-width agnostic after the wave64-safe sweep (32-lane
+    // xor trees, LocalInvocationIndex math), so the driver picks its native
+    // subgroup size. STRATA_VK_W32=1 restores the old wave32 pin when the
+    // device supports selecting it (VK_EXT_subgroup_size_control, core 1.3).
     {
         VkPhysicalDeviceSubgroupSizeControlProperties ssc{
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
@@ -389,7 +400,9 @@ Context::Context() : impl_(new Impl) {
         p2.pNext = &sg;
         vkGetPhysicalDeviceProperties2(i.phys, &p2);
         i.subgroup_size = sg.subgroupSize;
-        if (ssc.minSubgroupSize <= 32 && ssc.maxSubgroupSize >= 32)
+        const bool pin32 = std::getenv("STRATA_VK_W32") && std::getenv("STRATA_VK_W32")[0] == char(49);
+        if (pin32 && dr == VK_SUCCESS && sscf.subgroupSizeControl &&
+            ssc.minSubgroupSize <= 32 && ssc.maxSubgroupSize >= 32)
             i.req_subgroup_size = 32;
     }
     vkGetDeviceQueue(i.dev, i.qfamily, 0, &i.queue);
@@ -2254,7 +2267,10 @@ Pipeline Context::pipeline_uncached(int lib, const std::string& fn, const Consta
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rsz{
         VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
     rsz.requiredSubgroupSize = i.req_subgroup_size;
-    if (i.req_subgroup_size) ci.stage.pNext = &rsz;
+    if (i.req_subgroup_size) {
+        ci.stage.pNext = &rsz;
+        ci.stage.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+    }
     ci.layout = p->layout;
     vk_check(vkCreateComputePipelines(i.dev, VK_NULL_HANDLE, 1, &ci, nullptr, &p->pipe),
              "vkCreateComputePipelines");
