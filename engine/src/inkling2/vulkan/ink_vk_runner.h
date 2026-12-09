@@ -1559,7 +1559,7 @@ struct InkVulkanRunner {
                 } else {
                     const int nq = is_swa ? 1 : 3;
                     vk::Dispatch d;
-                    d.p = &p_attn_res_mix_norm; d.grid[0] = (uint32_t)M; d.tg[0] = 256;
+                    d.p = &p_attn_res_mix_norm; d.grid[0] = (uint32_t)M; d.grid[1] = (uint32_t)nq; d.tg[0] = 256;
                     vk::Arg nw0 = is_swa ? mod->tw(p + ".attn_norm.weight") : mod->tw(p + ".q_input_norm.weight");
                     vk::Arg nw1 = is_swa ? nw0 : mod->tw(p + ".k_input_norm.weight");
                     vk::Arg nw2 = is_swa ? nw0 : mod->tw(p + ".v_input_norm.weight");
@@ -1575,7 +1575,7 @@ struct InkVulkanRunner {
                     // Runs CONCURRENTLY with the cross-pass b_msgs attn_res_mix (disjoint inputs & outputs -> -24 barriers!)
                     vk::Dispatch d;
                     d.barrier = false;
-                    d.p = &p_attn_res_mix; d.grid[0] = (uint32_t)M; d.tg[0] = 256;
+                    d.p = &p_attn_res_mix; d.grid[0] = (uint32_t)M; d.grid[1] = (uint32_t)nq; d.tg[0] = 256;
                     int boff = 0;
                     d.args = {vk::Arg::B(b_blocks), vk::Arg::B(b_cur),
                               mod->tw("model.llm.attn_res.attn_queries." + std::to_string(ip - 1)),
@@ -2602,7 +2602,7 @@ struct InkVulkanRunner {
                 if (p_idx > 0) {
                     vk::Dispatch dm;
                     dm.p = &p_attn_res_mix;
-                    dm.grid[0] = (uint32_t)M; dm.tg[0] = 256;
+                    dm.grid[0] = (uint32_t)M; dm.grid[1] = 4; dm.tg[0] = 256;
                     int nq = 4, boff = 0;
                     dm.args = {vk::Arg::B(b_bank_blk), vk::Arg::B(b_bank_out),
                                vk::Arg::B(mod->msg_queries_buf, (size_t)(ip - c.core_start) * 4 * D * 4),

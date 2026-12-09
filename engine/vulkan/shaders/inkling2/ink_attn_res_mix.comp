@@ -35,7 +35,9 @@ void main() {
     barrier();
 
     const float inv_sqrt_d = 1.0 / 48.0;
-    for (int qq = 0; qq < pc.n_queries; ++qq) {
+    const int qq0 = (gl_NumWorkGroups.y > 1u) ? int(gl_WorkGroupID.y) : 0;
+    const int qq1 = (gl_NumWorkGroups.y > 1u) ? int(gl_WorkGroupID.y) + 1 : pc.n_queries;
+    for (int qq = qq0; qq < qq1; ++qq) {
         const uint qb = uint(qq) * INK_D;
         for (int s = 0; s < S; ++s) {
             const float inv = inv_s[s];
