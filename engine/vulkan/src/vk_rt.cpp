@@ -98,6 +98,7 @@ struct Context::Impl {
     uint32_t subgroup_size = 0;      // device native subgroup size
     uint32_t req_subgroup_size = 0;  // pin to 32 when the device can select (EXT/core-1.3)
     bool sg_size_control = false;    // subgroupSizeControl feature enabled on device
+    bool full_subgroups = false;     // computeFullSubgroups feature enabled on device
     PFN_vkGetMemoryHostPointerPropertiesEXT get_mem_host_ptr_props = nullptr;
     bool host_import_broken = false;  // a host-pointer import returned
                                       // VK_ERROR_INVALID_EXTERNAL_HANDLE: skip
@@ -338,8 +339,9 @@ Context::Context() : impl_(new Impl) {
         i.get_mem_host_ptr_props = (PFN_vkGetMemoryHostPointerPropertiesEXT)
             vkGetDeviceProcAddr(i.dev, "vkGetMemoryHostPointerPropertiesEXT");
         i.sg_size_control = sscf.subgroupSizeControl == VK_TRUE;
-        fprintf(stderr, "strata-vk: subgroupSizeControl=%u (env STRATA_VK_W32)\n",
-                (unsigned)i.sg_size_control);
+        i.full_subgroups = sscf.computeFullSubgroups == VK_TRUE;
+        fprintf(stderr, "strata-vk: subgroupSizeControl=%u fullSubgroups=%u (env STRATA_VK_W32)\n",
+                (unsigned)i.sg_size_control, (unsigned)i.full_subgroups);
     }
     i.heap_budget.assign(i.mem_props.memoryHeapCount, 0);
     i.heap_used.assign(i.mem_props.memoryHeapCount, 0);
@@ -386,10 +388,11 @@ Context::Context() : impl_(new Impl) {
                 i.heap_budget[h] = bp.heapBudget[h];
     }
 #endif
-    // Kernels are subgroup-width agnostic after the wave64-safe sweep (32-lane
-    // xor trees, LocalInvocationIndex math), so the driver picks its native
-    // subgroup size. STRATA_VK_W32=1 restores the old wave32 pin when the
-    // device supports selecting it (VK_EXT_subgroup_size_control, core 1.3).
+    // Kernels use fixed 32-lane groups (sg32_* xor trees, LocalInvocationIndex
+    // math), so any subgroup size >= 32 is correct and the driver picks its
+    // native size (RADV wave64). Pin to 32 when the driver could go smaller
+    // (minSubgroupSize < 32, e.g. ANV SIMD8/16) or when STRATA_VK_W32=1 asks
+    // for the old pinned behavior (VK_EXT_subgroup_size_control, core 1.3).
     {
         VkPhysicalDeviceSubgroupSizeControlProperties ssc{
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
@@ -400,8 +403,13 @@ Context::Context() : impl_(new Impl) {
         p2.pNext = &sg;
         vkGetPhysicalDeviceProperties2(i.phys, &p2);
         i.subgroup_size = sg.subgroupSize;
-        const bool pin32 = std::getenv("STRATA_VK_W32") && std::getenv("STRATA_VK_W32")[0] == char(49);
-        if (pin32 && dr == VK_SUCCESS && sscf.subgroupSizeControl &&
+        // Pin to 32 whenever the driver could pick a smaller subgroup: the
+        // sg32_* xor trees in ink_common.glsl are wrong below 32 lanes (ANV's
+        // SIMD8/16). min >= 32 means native selection is safe (RADV wave64).
+        const bool want32 =
+            (std::getenv("STRATA_VK_W32") && std::getenv("STRATA_VK_W32")[0] == char(49)) ||
+            ssc.minSubgroupSize < 32;
+        if (want32 && dr == VK_SUCCESS && sscf.subgroupSizeControl &&
             ssc.minSubgroupSize <= 32 && ssc.maxSubgroupSize >= 32)
             i.req_subgroup_size = 32;
     }
@@ -2269,7 +2277,8 @@ Pipeline Context::pipeline_uncached(int lib, const std::string& fn, const Consta
     rsz.requiredSubgroupSize = i.req_subgroup_size;
     if (i.req_subgroup_size) {
         ci.stage.pNext = &rsz;
-        ci.stage.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+        if (i.full_subgroups)
+            ci.stage.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
     }
     ci.layout = p->layout;
     vk_check(vkCreateComputePipelines(i.dev, VK_NULL_HANDLE, 1, &ci, nullptr, &p->pipe),
