@@ -130,6 +130,7 @@ struct InkVulkanRunner {
     static uint64_t df2_bytes_estimate(int slots) { return (1118ull << 20) + (uint64_t)std::max(1, slots) * (43ull << 20); }
     bool is_apple10 = false;
     bool is_radv = false;                 // AMD RADV: INK_Q8ROW_VEC build of ink_linear_q8row_mv measured faster
+    bool is_nvidia = false;               // NVIDIA: decode overlap on by default (overlap_ok)
     bool use_mpp = false, use_mpp_trunk_f16 = false, use_mpp_trunk_i8 = false, use_dspark_f16 = false;
     int mpp_decomp_cap = 0;
 
@@ -313,6 +314,7 @@ struct InkVulkanRunner {
         }
         is_apple10 = cx->has_family_apple(10);
         is_radv = cx->device_name().find("RADV") != std::string::npos;
+        is_nvidia = cx->device_name().find("NVIDIA") != std::string::npos;
         max_slots = std::max(1, std::min(64, slots));
         df2_slot_off.assign((size_t)max_slots, 0);
         df2_hw_ok = M5MaxCfg::hardware_matches(cx->device_name(), cx->has_family_apple(10), cx->supports_vulkan4(), cx->gpu_core_count(), cx->physical_memory_bytes());
@@ -2890,14 +2892,19 @@ struct InkVulkanRunner {
 
     // Single-slot decode may overlap: while token N runs, the tape for N+1 (same slot, pos+1) is recorded.
     // A call that matches the prediction submits that tape; any other call discards it.
+    // STRATA_VK_OVERLAP=1 / 0 forces it on / off. Unset, it is on where it was measured faster (NVIDIA) only.
     bool overlap_ok(const InkBatchStep& step) const {
-        static const bool off = [] {
+        static const int forced = [] {
             const char* e = std::getenv("STRATA_VK_OVERLAP");
-            const char* pe = std::getenv("STRATA_INK_M5MAX_PROF");
-            return (e && e[0] == '0') || (pe && pe[0] == '1') || std::getenv("INK_VK_DSLIST") ||
-                   std::getenv("INK_VK_STEPDUMP") || std::getenv("INK_VK_VISIT_DUMP") || std::getenv("INK_VK_PREFIX");
+            return (e && e[0]) ? (e[0] == '0' ? 0 : 1) : -1;
         }();
-        return !off && step.M == 1 && !step.is_tree && !step.capture_taps && step.is_img.empty() &&
+        static const bool debug_env = [] {
+            const char* pe = std::getenv("STRATA_INK_M5MAX_PROF");
+            return (pe && pe[0] == '1') || std::getenv("INK_VK_DSLIST") || std::getenv("INK_VK_STEPDUMP") ||
+                   std::getenv("INK_VK_VISIT_DUMP") || std::getenv("INK_VK_PREFIX");
+        }();
+        const bool on = forced >= 0 ? forced == 1 : is_nvidia;
+        return on && !debug_env && step.M == 1 && !step.is_tree && !step.capture_taps && step.is_img.empty() &&
                !(m5.active && m5.use_flat_tape);
     }
 
