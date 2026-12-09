@@ -1430,7 +1430,7 @@ staged:
                             VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
                 bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
                 if (vkCreateBuffer(i.dev, &bci, nullptr, &b->buf) != VK_SUCCESS) {
-                    delete b; ok = false; break;
+                    delete b; ok = false; retry_smaller = cap_i == 0; break;
                 }
                 VkMemoryRequirements req;
                 vkGetBufferMemoryRequirements(i.dev, b->buf, &req);
@@ -1564,6 +1564,12 @@ staged:
                             // ownership so the HOST fallback below cannot
                             // re-free this handle (wB4 review).
                             b->mem = VK_NULL_HANDLE;
+                        }
+                        if (cap_i == 0) {   // as above: the chunk grid, never a whole-Section host buffer
+                            vkDestroyBuffer(i.dev, b->buf, nullptr);
+                            delete b;
+                            retry_smaller = true;
+                            break;
                         }
                         if (host_from_off == ~0ull) host_from_off = coff;
                         // Reserve boundary reached mid-grid: place this chunk
