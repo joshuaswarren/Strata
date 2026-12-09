@@ -146,6 +146,23 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
     // this aliases the generic <stem>.spv like the prefill copy does.
     lib_moe_m1 = build(kMoe, (int)(sizeof(kMoe) / sizeof(kMoe[0])), common_src + moe_defs + "#define MOE_TB 1\n" + moe_src);
     if (lib_moe_m1 < 0) { err = "moe m1 GLSL: " + err; return false; }
+    // Cooperative-matrix MoE tiles (GL_KHR_cooperative_matrix): the Metal
+    // simdgroup-matrix mm kernels' vk port, sf4 codec first. The extensions
+    // must precede the prelude's declarations, so they are spliced in right
+    // after #version. Optional: toolchains without the extension leave the
+    // lib at -1 and the runner keeps the situ path.
+    {
+        static const char* kMoeMm[] = { "ink_moe_gu_mm_sf4", "ink_moe_dn_mm_sf4" };
+        std::string mm_src = common_src;
+        const size_t vp = mm_src.find('\n');
+        if (vp != std::string::npos)
+            mm_src.insert(vp + 1,
+                          "#extension GL_KHR_cooperative_matrix : require\n"
+                          "#extension GL_KHR_memory_scope_semantics : require\n");
+        lib_moe_mm = build(kMoeMm, (int)(sizeof(kMoeMm) / sizeof(kMoeMm[0])),
+                           mm_src + moe_defs + moe_src);
+        if (lib_moe_mm < 0) fprintf(stderr, "[ink_vk] moe mm GLSL: %s\n", err.c_str());
+    }
     // DSpark greedy draft set (optional - runner gates on lib_dspark >= 0).
     lib_dspark = build(kDspark, (int)(sizeof(kDspark) / sizeof(kDspark[0])), common_src);
     if (lib_dspark < 0) fprintf(stderr, "[ink_vk] dspark GLSL: %s\n", err.c_str());

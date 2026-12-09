@@ -116,7 +116,7 @@ struct InkVulkanRunner {
     InkVulkanVision vis;
 
     int lib_codecs = -1, lib_ops = -1, lib_dspark = -1, lib_vis = -1, lib_mpp = -1, lib_dflash2 = -1, lib_moe = -1,
-        lib_moe_pf = -1, lib_moe_m1 = -1, lib_q8vec = -1;
+        lib_moe_pf = -1, lib_moe_m1 = -1, lib_q8vec = -1, lib_moe_mm = -1;
     M5MaxCfg m5;
     InkVulkanDFlash2 df2;
     bool use_dflash2 = false;
@@ -397,8 +397,8 @@ struct InkVulkanRunner {
         p_moe_dn_sk4    = cx->pipeline(lib_codecs, "ink_moe_dn_sk4");
         p_moe_gu_sk5    = cx->pipeline(lib_codecs, "ink_moe_gu_sk5");
         p_moe_dn_sk5    = cx->pipeline(lib_codecs, "ink_moe_dn_sk5");
-        p_moe_gu_mm_sf4 = cx->pipeline(lib_codecs, "ink_moe_gu_mm_sf4");
-        p_moe_dn_mm_sf4 = cx->pipeline(lib_codecs, "ink_moe_dn_mm_sf4");
+        p_moe_gu_mm_sf4 = lib_moe_mm >= 0 ? cx->pipeline(lib_moe_mm, "ink_moe_gu_mm_sf4") : vk::Pipeline{};
+        p_moe_dn_mm_sf4 = lib_moe_mm >= 0 ? cx->pipeline(lib_moe_mm, "ink_moe_dn_mm_sf4") : vk::Pipeline{};
         p_moe_gu_mm_mx8 = cx->pipeline(lib_codecs, "ink_moe_gu_mm_mx8");
         p_moe_dn_mm_mx8 = cx->pipeline(lib_codecs, "ink_moe_dn_mm_mx8");
         p_moe_gu_mm_gen = cx->pipeline(lib_codecs, "ink_moe_gu_mm_gen");
@@ -2438,15 +2438,17 @@ struct InkVulkanRunner {
                         ds.push_back(std::move(d));
                     }
                 }
-                const bool use_moe_mm = false;  // vk V1: moe mm kernels unported
+                // Cooperative-matrix tiled kernels (sf4 port): Metal's M>=48 path.
+                const bool use_moe_mm = cx->has_cooperative_matrix() && lib_moe_mm >= 0 && M >= 48 &&
+                                        layer_homog_gu[ip] == 15 && layer_homog_dn[ip] == 15;
                 if (use_moe_mm) {
                     {
                         vk::Dispatch d;
-                        d.p = (layer_homog_gu[ip] == 15) ? &p_moe_gu_mm_sf4
-                            : (layer_homog_gu[ip] == 16) ? &p_moe_gu_mm_mx8 : &p_moe_gu_mm_gen;
+                        d.p = &p_moe_gu_mm_sf4;
                         d.ind_off = 8 * sizeof(uint32_t);
                         d.tg[0] = 256; d.indirect = &b_moe_meta;
-                        d.args = {mod->sec4_arg(0), vk::Arg::B(mod->expert_dev_buf, ex_off), vk::Arg::B(b_mlp_in),
+                        d.args = {vk::Arg::BArr(mod->sec4_piece_bufs.data(), (int)mod->sec4_piece_bufs.size(), 0),
+                                  vk::Arg::B(mod->expert_dev_buf, ex_off), vk::Arg::B(b_mlp_in),
                                   vk::Arg::B(b_moe_tiles), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
                                   vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h),
                                   mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
@@ -2454,11 +2456,11 @@ struct InkVulkanRunner {
                     }
                     {
                         vk::Dispatch d;
-                        d.p = (layer_homog_dn[ip] == 15) ? &p_moe_dn_mm_sf4
-                            : (layer_homog_dn[ip] == 16) ? &p_moe_dn_mm_mx8 : &p_moe_dn_mm_gen;
+                        d.p = &p_moe_dn_mm_sf4;
                         d.ind_off = 8 * sizeof(uint32_t);
                         d.tg[0] = 256; d.indirect = &b_moe_meta;
-                        d.args = {mod->sec4_arg(0), vk::Arg::B(mod->expert_dev_buf, ex_off), vk::Arg::B(b_topk_w),
+                        d.args = {vk::Arg::BArr(mod->sec4_piece_bufs.data(), (int)mod->sec4_piece_bufs.size(), 0),
+                                  vk::Arg::B(mod->expert_dev_buf, ex_off), vk::Arg::B(b_topk_w),
                                   vk::Arg::B(b_moe_tiles), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
                                   vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h), vk::Arg::B(b_moe_yp),
                                   mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
