@@ -174,7 +174,7 @@ struct InkVulkanRunner {
     static constexpr int kMoePfMinM = 128;
     vk::Pipeline p_moe_gu_sf4, p_moe_dn_sf4, p_moe_gu_mx8, p_moe_dn_mx8;
     vk::Pipeline p_moe_gu_sk2, p_moe_dn_sk2, p_moe_gu_sk3, p_moe_dn_sk3, p_moe_gu_sk4, p_moe_dn_sk4, p_moe_gu_sk5, p_moe_dn_sk5;
-    vk::Pipeline p_moe_gu_mm_sf4, p_moe_dn_mm_sf4, p_moe_gu_mm_mx8, p_moe_dn_mm_mx8, p_moe_gu_mm_gen, p_moe_dn_mm_gen;
+    vk::Pipeline p_moe_gu_mm_gen, p_moe_dn_mm_gen;
     int layer_homog_gu[24]{};
     int layer_homog_dn[24]{};
     uint32_t layer_gu_mask[24]{};
@@ -397,12 +397,8 @@ struct InkVulkanRunner {
         p_moe_dn_sk4    = cx->pipeline(lib_codecs, "ink_moe_dn_sk4");
         p_moe_gu_sk5    = cx->pipeline(lib_codecs, "ink_moe_gu_sk5");
         p_moe_dn_sk5    = cx->pipeline(lib_codecs, "ink_moe_dn_sk5");
-        p_moe_gu_mm_sf4 = lib_moe_mm >= 0 ? cx->pipeline(lib_moe_mm, "ink_moe_gu_mm_sf4") : vk::Pipeline{};
-        p_moe_dn_mm_sf4 = lib_moe_mm >= 0 ? cx->pipeline(lib_moe_mm, "ink_moe_dn_mm_sf4") : vk::Pipeline{};
-        p_moe_gu_mm_mx8 = cx->pipeline(lib_codecs, "ink_moe_gu_mm_mx8");
-        p_moe_dn_mm_mx8 = cx->pipeline(lib_codecs, "ink_moe_dn_mm_mx8");
-        p_moe_gu_mm_gen = cx->pipeline(lib_codecs, "ink_moe_gu_mm_gen");
-        p_moe_dn_mm_gen = cx->pipeline(lib_codecs, "ink_moe_dn_mm_gen");
+        p_moe_gu_mm_gen = lib_moe_mm >= 0 ? cx->pipeline(lib_moe_mm, "ink_moe_gu_mm_gen") : vk::Pipeline{};
+        p_moe_dn_mm_gen = lib_moe_mm >= 0 ? cx->pipeline(lib_moe_mm, "ink_moe_dn_mm_gen") : vk::Pipeline{};
         p_moe_red8      = cx->pipeline(lib_codecs, "ink_moe_reduce8");
 
         // Detect homogeneous layers & per-layer codec bitmasks for zero-spill concurrent dispatch!
@@ -2438,31 +2434,32 @@ struct InkVulkanRunner {
                         ds.push_back(std::move(d));
                     }
                 }
-                // Cooperative-matrix tiled kernels (sf4 port): Metal's M>=48 path.
-                const bool use_moe_mm = cx->has_cooperative_matrix() && lib_moe_mm >= 0 && M >= 48 &&
-                                        layer_homog_gu[ip] == 15 && layer_homog_dn[ip] == 15;
-                if (use_moe_mm) {
+                // Cooperative-matrix tiled kernels (gen port: sf4/mx8/sk; GGUF stays situ).
+                // Metal's M>=48 path. Opt-in: perf-neutral vs the TB16 situ pair on RADV
+                // GFX1201 (measured 464 vs 473 ppts @512), kept for vendors where coopmat
+                // wins. STRATA_VK_MOE_MM=1 turns both sides on; STRATA_VK_MOE_MM_SEL=1|2|3
+                // selects gu|dn|both.
+                const uint32_t mm_supp = 0x1817Cu;  // bits {2,3,4,5,6,8,15,16}
+                static const int mm_sel = [] {
+                    const char* e = std::getenv("STRATA_VK_MOE_MM_SEL");
+                    const char* e0 = std::getenv("STRATA_VK_MOE_MM");
+                    if (e) return std::atoi(e);
+                    return (e0 && e0[0] == '1') ? 3 : 0;
+                }();
+                const bool use_mm_gu = (mm_sel & 1) && cx->has_cooperative_matrix() && lib_moe_mm >= 0 && M >= 48 &&
+                                       ((layer_gu_mask[ip] | layer_dn_mask[ip]) & ~mm_supp) == 0;
+                const bool use_mm_dn = (mm_sel & 2) && cx->has_cooperative_matrix() && lib_moe_mm >= 0 && M >= 48 &&
+                                       ((layer_gu_mask[ip] | layer_dn_mask[ip]) & ~mm_supp) == 0;
+                if (use_mm_gu) {
                     {
                         vk::Dispatch d;
-                        d.p = &p_moe_gu_mm_sf4;
+                        d.p = &p_moe_gu_mm_gen;
                         d.ind_off = 8 * sizeof(uint32_t);
                         d.tg[0] = 256; d.indirect = &b_moe_meta;
                         d.args = {vk::Arg::BArr(mod->sec4_piece_bufs.data(), (int)mod->sec4_piece_bufs.size(), 0),
                                   vk::Arg::B(mod->expert_dev_buf, ex_off), vk::Arg::B(b_mlp_in),
                                   vk::Arg::B(b_moe_tiles), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
                                   vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h),
-                                  mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
-                        ds.push_back(std::move(d));
-                    }
-                    {
-                        vk::Dispatch d;
-                        d.p = &p_moe_dn_mm_sf4;
-                        d.ind_off = 8 * sizeof(uint32_t);
-                        d.tg[0] = 256; d.indirect = &b_moe_meta;
-                        d.args = {vk::Arg::BArr(mod->sec4_piece_bufs.data(), (int)mod->sec4_piece_bufs.size(), 0),
-                                  vk::Arg::B(mod->expert_dev_buf, ex_off), vk::Arg::B(b_topk_w),
-                                  vk::Arg::B(b_moe_tiles), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
-                                  vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h), vk::Arg::B(b_moe_yp),
                                   mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
                         ds.push_back(std::move(d));
                     }
@@ -2494,6 +2491,21 @@ struct InkVulkanRunner {
                                   vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h)};
                         ds.push_back(std::move(d));
                     }
+                }
+                if (use_mm_dn) {
+                    {
+                        vk::Dispatch d;
+                        d.p = &p_moe_dn_mm_gen;
+                        d.ind_off = 8 * sizeof(uint32_t);
+                        d.tg[0] = 256; d.indirect = &b_moe_meta;
+                        d.args = {vk::Arg::BArr(mod->sec4_piece_bufs.data(), (int)mod->sec4_piece_bufs.size(), 0),
+                                  vk::Arg::B(mod->expert_dev_buf, ex_off), vk::Arg::B(b_topk_w),
+                                  vk::Arg::B(b_moe_tiles), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
+                                  vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h), vk::Arg::B(b_moe_yp),
+                                  mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
+                        ds.push_back(std::move(d));
+                    }
+                } else {
                     if (m5.active && !m5.exact && layer_all_rco_dn[ip]) {
                         bool first = true;
                         for (int ri = 0; ri < 6; ++ri) {
@@ -2964,6 +2976,7 @@ struct InkVulkanRunner {
                 {"cur", &b_cur, (size_t)M * D}, {"in3", &b_in3, (size_t)3 * M_stride},
                 {"q", &b_q, (size_t)M * 3072}, {"attn_out", &b_attn_out, (size_t)M * 3072},
                 {"wo_raw", &b_wo_raw, (size_t)M * D}, {"moe_yp", &b_moe_yp, (size_t)M * 8 * D},
+                {"moe_h", &b_moe_h, (size_t)M * 8 * 1152},
             };
             std::vector<vk::Dispatch> one(1);
             for (size_t k = 0; k < kmax; ++k) {
@@ -2977,6 +2990,40 @@ struct InkVulkanRunner {
                     fprintf(stderr, " %s=%.3g", t.nm, std::sqrt(s2 / t.n));
                 }
                 fprintf(stderr, "\n");
+                // debug: read back moe plan/mm intermediates (device-local bufs)
+                if (std::getenv("INK_VK_MOE_DUMP") && ds[k].p) {
+                    const std::string& nm = ds[k].p->name;
+                    auto rd = [&](const vk::Buffer& b, size_t off, void* dst, size_t n) {
+                        std::memset(dst, 0xAA, n);
+                        std::vector<vk::Context::Transfer> tr = {
+                            vk::Context::read(b, off, dst, n)};
+                        cx->transfer(tr);
+                    };
+                    if (nm == "ink_moe_plan") {
+                        uint32_t mt[16], tl[24][2]; int pl[48];
+                        rd(b_moe_meta, 0, mt, sizeof(mt));
+                        rd(b_moe_tiles, 0, tl, sizeof(tl));
+                        rd(b_moe_pairs, 0, pl, sizeof(pl));
+                        fprintf(stderr, "  meta[0..13]:");
+                        for (int i = 0; i < 14; ++i) fprintf(stderr, " %u", mt[i]);
+                        fprintf(stderr, "\n  tl[0..11] (e<<16|rem, off):");
+                        for (int i = 0; i < 12; ++i)
+                            fprintf(stderr, " (%u,%u)", tl[i][0], tl[i][1]);
+                        fprintf(stderr, "\n  pl[0..23]:");
+                        for (int i = 0; i < 24; ++i) fprintf(stderr, " %d", pl[i]);
+                        fprintf(stderr, "\n");
+                    } else if (nm == "ink_moe_gu_mm_gen" || nm == "ink_moe_dn_mm_gen" ||
+                               nm == "ink_moe_gu" || nm == "ink_moe_dn") {
+                        float h[16], y[16];
+                        rd(b_moe_h, 0, h, sizeof(h));
+                        rd(b_moe_yp, 0, y, sizeof(y));
+                        fprintf(stderr, "  h[0..7]:");
+                        for (int i = 0; i < 8; ++i) fprintf(stderr, " %.4g", h[i]);
+                        fprintf(stderr, "\n  yp[0..7]:");
+                        for (int i = 0; i < 8; ++i) fprintf(stderr, " %.4g", y[i]);
+                        fprintf(stderr, "\n");
+                    }
+                }
             }
             return true;
         }

@@ -147,12 +147,12 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
     lib_moe_m1 = build(kMoe, (int)(sizeof(kMoe) / sizeof(kMoe[0])), common_src + moe_defs + "#define MOE_TB 1\n" + moe_src);
     if (lib_moe_m1 < 0) { err = "moe m1 GLSL: " + err; return false; }
     // Cooperative-matrix MoE tiles (GL_KHR_cooperative_matrix): the Metal
-    // simdgroup-matrix mm kernels' vk port, sf4 codec first. The extensions
+    // simdgroup-matrix mm kernels' vk port (sf4/mx8/sk; GGUF stays situ). The extensions
     // must precede the prelude's declarations, so they are spliced in right
     // after #version. Optional: toolchains without the extension leave the
     // lib at -1 and the runner keeps the situ path.
     {
-        static const char* kMoeMm[] = { "ink_moe_gu_mm_sf4", "ink_moe_dn_mm_sf4" };
+        static const char* kMoeMm[] = { "ink_moe_gu_mm_gen", "ink_moe_dn_mm_gen" };
         std::string mm_src = common_src;
         const size_t vp = mm_src.find('\n');
         if (vp != std::string::npos)
