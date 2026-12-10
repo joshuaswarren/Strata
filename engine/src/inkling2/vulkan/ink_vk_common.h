@@ -336,7 +336,7 @@ struct InkVulkanModel {
     uint64_t sec4_off = 0, sec4_bytes = 0;
     uint8_t format_minor = 0;
     bool page16k = false;                  // the 16 KiB-aligned .strata layout (SQ-20 v2 and later): the only pack DFlash 2 is validated on (strata_layout.hpp)
-    static constexpr size_t kMaxSec4Chunks = 4;
+    static constexpr size_t kMaxSec4Chunks = 8;
     vk::Buffer sec1_buf;                  // zero-copy wrap over Section 1 (trunk + DSpark)
     uint64_t sec1_map_off = 0;
     vk::Buffer sec4_bufs[kMaxSec4Chunks]; // 1..4 page-aligned zero-copy Vulkan buffers over Section 4

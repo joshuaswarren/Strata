@@ -1,4 +1,5 @@
 #version 460
+#extension GL_KHR_shader_subgroup_clustered : enable
 // engine/vulkan/shaders/inkling2/ink_common.glsl - shared prelude for the
 // Inkling-2-Mini Vulkan kernels. Passed to vk::Context::compile() as the
 // `prelude` argument (the Metal files' ggml-common.h equivalent): every
@@ -29,26 +30,10 @@
 #define simd_sum(v) sg32_sum(v)
 #define simd_shuffle_xor(v, m) subgroupShuffleXor(v, uint(m))
 #define simd_prefix_exclusive_sum(v) sg32_excl(v)
-float sg32_sum(float v) {
-    v += subgroupShuffleXor(v, 1u); v += subgroupShuffleXor(v, 2u);
-    v += subgroupShuffleXor(v, 4u); v += subgroupShuffleXor(v, 8u);
-    v += subgroupShuffleXor(v, 16u); return v;
-}
-uint sg32_sum(uint v) {
-    v += subgroupShuffleXor(v, 1u); v += subgroupShuffleXor(v, 2u);
-    v += subgroupShuffleXor(v, 4u); v += subgroupShuffleXor(v, 8u);
-    v += subgroupShuffleXor(v, 16u); return v;
-}
-float sg32_maxf(float v) {
-    v = max(v, subgroupShuffleXor(v, 1u)); v = max(v, subgroupShuffleXor(v, 2u));
-    v = max(v, subgroupShuffleXor(v, 4u)); v = max(v, subgroupShuffleXor(v, 8u));
-    v = max(v, subgroupShuffleXor(v, 16u)); return v;
-}
-uint sg32_minu(uint v) {
-    v = min(v, subgroupShuffleXor(v, 1u)); v = min(v, subgroupShuffleXor(v, 2u));
-    v = min(v, subgroupShuffleXor(v, 4u)); v = min(v, subgroupShuffleXor(v, 8u));
-    v = min(v, subgroupShuffleXor(v, 16u)); return v;
-}
+float sg32_sum(float v) { return subgroupClusteredAdd(v, 32u); }
+uint sg32_sum(uint v) { return subgroupClusteredAdd(v, 32u); }
+float sg32_maxf(float v) { return subgroupClusteredMax(v, 32u); }
+uint sg32_minu(uint v) { return subgroupClusteredMin(v, 32u); }
 // bounded Hillis-Steele exclusive scan over the 32-aligned lane block
 int sg32_excl(int v) {
     const uint l = gl_LocalInvocationIndex & 31u;
