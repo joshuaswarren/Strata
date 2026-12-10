@@ -257,7 +257,7 @@ bool gdn_commit_dev(const GdnShape& s, const GdnWeights& w, const GdnState& st, 
     namespace K = strata::kernels;
     const int C = s.conv_dim();
     K::gdn_conv_commit(st.hist, vb.qkv, C, keep_dev, stream);
-    K::gdn_step_norm_multi(st.S, vb.h, C, vb.gate, vb.beta, vb.z, w.norm, kEps, sc.oc, s.hk, s.hv, n, keep_dev, stream);
+    K::gdn_step_norm_multi(st.S, vb.h, C, vb.gate, vb.beta, vb.z, w.norm, kEps, sc.oc, s.hk, s.hv, n, keep_dev, stream, n);   // t_out_begin = n: the commit is state-only (its outputs in sc.oc are never read)
     return launch_ok(err, "gdn_commit_dev");
 }
 
@@ -269,7 +269,7 @@ bool gdn_commit(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnS
     const int C = s.conv_dim();
     set_keep(sc, n_keep, stream);
     K::gdn_conv_commit(st.hist, vb.qkv, C, sc.keep, stream);
-    K::gdn_step_norm_multi(st.S, vb.h, C, vb.gate, vb.beta, vb.z, w.norm, kEps, sc.oc, s.hk, s.hv, vb.n, sc.keep, stream);
+    K::gdn_step_norm_multi(st.S, vb.h, C, vb.gate, vb.beta, vb.z, w.norm, kEps, sc.oc, s.hk, s.hv, vb.n, sc.keep, stream, vb.n);   // state-only commit: sc.oc is never read
     vb.n = 0;
     return launch_ok(err, "gdn_commit");
 }
