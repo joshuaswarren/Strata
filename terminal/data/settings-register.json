@@ -71891,7 +71891,7 @@
     "doc_mentions": [],
     "first_commit": "f4282cf55e",
     "first_date": "2026-12-09",
-    "since": "v0.2.28",
+    "since": null,
     "last_commit": "f4282cf55e",
     "last_date": "2026-12-09",
     "status": "default",
