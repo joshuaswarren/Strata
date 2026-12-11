@@ -21,7 +21,7 @@ layout(set=0, binding=8) readonly buffer B8v { vec4 h4[]; };
 // Aliased u32 view of the sec4 chunk buffers (same binding 0, arrayed like Sec4B):
 // byte-granular loads stall NVIDIA; every codec accessor below goes through
 // word-granular s4_* loads with shift-extract. Bit-exact vs byte reads.
-layout(set=0, binding=0) readonly buffer Sec4W { uint w[]; } sec4_32[4];
+layout(set=0, binding=0) readonly buffer Sec4W { uint w[]; } sec4_32[64];
 #define S4W(c) sec4_32[nonuniformEXT(c)].w
 uint s4_u8(int c, uint a)  { return (S4W(c)[a >> 2] >> ((a & 3u) << 3)) & 255u; }
 uint s4_u16(int c, uint a) {
