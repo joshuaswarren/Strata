@@ -2548,7 +2548,7 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t 
                 VkBufferMemoryBarrier vbs[32];
                 uint32_t nv = 0;
                 bool emitted_all = false;
-                if (buf_bar) {
+                if (buf_bar && !d.indirect) {
                     // Per-buffer barriers on exactly the hazardous buffers;
                     // more than the inline cap -> one global barrier instead.
                     for (VkBuffer b : wset)
@@ -2579,7 +2579,11 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t 
                                 vb.size = VK_WHOLE_SIZE;
                             }
                 }
-                if (!buf_bar || emitted_all) {
+                // Indirect dispatches always take the global barrier: an
+                // earlier scoped emit may have already made the args buffer
+                // visible for shader reads and dropped it from pend_w
+                // (nv==0), which would lose INDIRECT_COMMAND_READ visibility.
+                if (!buf_bar || emitted_all || d.indirect) {
                     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
                     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
                     mb.dstAccessMask = dst_acc;
