@@ -460,6 +460,10 @@ Context::~Context() {
 
 std::string Context::device_name() const { return impl_->props.deviceName; }
 int Context::driver_id() const { return (int)impl_->driver_id; }
+static_assert(Context::kDriverIntelMesa == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA,
+              "vk_rt.h kDriverIntelMesa drifted from the SDK enum");
+static_assert(Context::kDriverMesaRadv == VK_DRIVER_ID_MESA_RADV,
+              "vk_rt.h kDriverMesaRadv drifted from the SDK enum");
 bool Context::has_cooperative_matrix() const { return impl_->coopmat; }
 int Context::gpu_core_count() const { return 0; }  // vendor-specific; fill per-device
 uint64_t Context::physical_memory_bytes() const {
