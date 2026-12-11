@@ -133,9 +133,14 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
         cx->device_name().find("NVIDIA") != std::string::npos ? "\n#define INK_E2M1_BITS 1\n" : "\n";
     // u32 view of the sec4 weight stream (INK_SEC4_U32): 1 load per weight word instead of 4 byte
     // loads + shifts. Safe only when every expert's body_off AND dn_off is 4-aligned (the loader
-    // 64-aligns body_off by construction; dn_off is artifact metadata). STRATA_VK_NO_SEC4U32=1
-    // forces the byte path on the same binary for A/B.
-    bool sec4_u32 = mod &&
+    // 64-aligns body_off by construction; dn_off is artifact metadata). Default-on only where the
+    // path was measured faster (ANV +15.9% decode on Arc Pro B60; RADV +1.6% on RX 9070, fork
+    // PR #37); every other driver keeps the byte path. STRATA_VK_NO_SEC4U32=1 forces the byte
+    // path on the same binary for A/B.
+    const int sec4_did = cx->driver_id();
+    const bool sec4_measured = sec4_did == 6 /*VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA*/ ||
+                               sec4_did == 3 /*VK_DRIVER_ID_MESA_RADV*/;
+    bool sec4_u32 = mod && sec4_measured &&
                     (!std::getenv("STRATA_VK_NO_SEC4U32") ||
                      std::getenv("STRATA_VK_NO_SEC4U32")[0] != '1');
     if (sec4_u32)

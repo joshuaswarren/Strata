@@ -168,6 +168,7 @@ public:
     Context& operator=(const Context&) = delete;
 
     std::string device_name() const;
+    int driver_id() const;          // VK_KHR_driver_properties driverID as int (0 if unknown)
     // VK_KHR_cooperative_matrix + supported types, queried at Context() time.
     // Phase 3's prefill GEMM (the mpp_mm equivalent) keys off this.
     bool has_cooperative_matrix() const;
