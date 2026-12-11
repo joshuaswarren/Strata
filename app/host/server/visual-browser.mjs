@@ -429,14 +429,15 @@ export function createVisualBrowserManager({
       '--no-first-run',
       '--no-default-browser-check',
       '--disable-background-networking',
-      '--disable-component-update',                    // a hosted runner's Chrome updater churns during the first navigation (updater.cc held a macOS job past 75 s twice in a row): components update on the person's own machines anyway
+      '--disable-component-update',                    // a headless tool browser needs no component downloads
       '--disable-sync',
       '--disable-extensions',
       '--disable-default-apps',
       '--disable-popup-blocking',
       '--mute-audio',
       '--hide-scrollbars',
-      '--disable-gpu-sandbox',
+      '--no-sandbox',                                  // headless automation convention (Playwright launches this way): sandboxed helpers stalled a hosted macOS runner's first navigation past 95 s (#40 CI - helper sandbox XPC denials, not the updater)
+      ...(process.platform === 'darwin' ? ['--use-mock-keychain', '--password-store=basic'] : []),
       'about:blank',
     ];
     const proc = spawn(found.path, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -644,8 +645,8 @@ export function createVisualBrowserManager({
     } catch (err) {
       if (first && /timed out/i.test(String(err?.message))) {
         try {
-          await sess.cdp.send('Page.navigate', { url }, 20_000);          /* a cold-start stall is a thing (Chrome's updater once
-          held a macOS runner's first navigation past 75 s): one second ask before calling it dead */
+          await sess.cdp.send('Page.navigate', { url }, 20_000);          /* a cold-start stall is a thing (a hosted macOS runner's
+          first navigation sat past 75 s): one second ask before calling it dead */
           sess.navigated = true;
           return;
         } catch (retryErr) {

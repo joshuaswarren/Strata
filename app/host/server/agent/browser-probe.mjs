@@ -22,8 +22,7 @@ export function browserCandidates(platform = process.platform, env = process.env
   if (platform === 'darwin') {
     return [
       ...own,
-      // Chrome for Testing first where it exists: the automation build does not register with Google Updater,
-      // whose wake-all churn once held a hosted macOS runner's first navigation past 100 s (#40 CI).
+      // Chrome for Testing first where it exists: the automation build is meant for exactly this driver use.
       { name: 'Google Chrome for Testing', path: '/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing' },
       { name: 'Google Chrome', path: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' },
       { name: 'Microsoft Edge', path: '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge' },
