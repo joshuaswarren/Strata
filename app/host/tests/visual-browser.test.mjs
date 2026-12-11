@@ -109,14 +109,19 @@ test('headless CDP visual browser opens staged HTML, snapshots @eN refs, glides 
 </body>
 </html>`;
 
-    const opened = await executeVisualBrowserTool(manager, {
-      sessionId: 's_test_vb',
-      name: 'browser_open',
-      args: { html: sampleHtml, title: 'Counter Page' },
-    });
-    if (opened.isError && /Browser action timed out \(Page\.navigate\)/.test(opened.text)) {
-      t.skip('the host browser never answered its first navigation (a cold-start stall, seen on the hosted macOS runner)');
-      return;
+    let opened;
+    try {
+      opened = await executeVisualBrowserTool(manager, {
+        sessionId: 's_test_vb',
+        name: 'browser_open',
+        args: { html: sampleHtml, title: 'Counter Page' },
+      });
+    } catch (err) {
+      if (process.platform === 'darwin' && /Browser action timed out \(Page\.navigate\)/.test(String(err?.message))) {
+        t.skip('the host browser never answered its first navigation (a cold-start stall on the hosted macOS runner)');
+        return;
+      }
+      throw err;
     }
     assert.match(opened.text, /@e1 button "Run Action"/);
     assert.ok(events.some(e => e.active === true && e.frame?.startsWith('data:image/jpeg;base64,')));
