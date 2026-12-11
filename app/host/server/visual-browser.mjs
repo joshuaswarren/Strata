@@ -429,6 +429,7 @@ export function createVisualBrowserManager({
       '--no-first-run',
       '--no-default-browser-check',
       '--disable-background-networking',
+      '--disable-component-update',                    // a hosted runner's Chrome updater churns during the first navigation (updater.cc held a macOS job past 75 s twice in a row): components update on the person's own machines anyway
       '--disable-sync',
       '--disable-extensions',
       '--disable-default-apps',
