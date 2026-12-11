@@ -156,7 +156,7 @@ struct InkVulkanRunner {
 
     // Pipelines
     vk::Pipeline p_lin_bf16_mv1, p_lin_bf16_mv, p_lin_bf16_mm8, p_lin_bf16_mm;
-    vk::Pipeline p_lin_q8_mv1, p_lin_q8_mv2, p_lin_q8_mv, p_lin_q8_mm8, p_lin_q8_mm;
+    vk::Pipeline p_lin_q8_mv1, p_lin_q8_mv2, p_lin_cat_mv, p_lin_q8_mv, p_lin_q8_mm8, p_lin_q8_mm;
     vk::Pipeline p_lin_f32, p_lin_f32_mm, p_lin_f32_exact_mm;
     vk::Pipeline p_lin_sk[9], p_lin_sk5_mm8, p_lin_sk6_mm8;
     vk::Pipeline p_unemb_argmax_q8, p_unemb_argmax_bf16, p_unemb_argmax_sk6, p_argmax_part;
@@ -345,6 +345,7 @@ struct InkVulkanRunner {
         p_lin_bf16_mm  = cx->pipeline(lib_codecs, "ink_linear_bf16_mm");
         p_lin_q8_mv1   = cx->pipeline(lib_codecs, "ink_linear_q8row_mv1");
         p_lin_q8_mv2   = cx->pipeline(lib_codecs, "ink_linear_q8row_mv2");
+        p_lin_cat_mv   = cx->pipeline(lib_codecs, "ink_linear_cat_mv");
         // RADV binds the INK_Q8ROW_VEC build (+3-4% RX 9070; ~0.5% slower on Borealis). The vec kernel
         // self-guards: K%4!=0 rows take its in-kernel scalar fallback, so no dispatch-side K check is
         // needed. No-shaderc builds load the same <stem>.spv for both libraries = scalar everywhere.
@@ -1853,8 +1854,9 @@ struct InkVulkanRunner {
                 // both weights bound in place, [q|gate] written contiguously to b_q).
                 const auto& t_wq = mod->man.get(p + ".attn.wq_du.weight");
                 const auto& t_ga = mod->man.get(p + ".attn.gate_attn.weight");
-                if (M == 1 && !std::getenv("STRATA_VK_NOQG") &&
-                    t_wq.fmt == FMT_Q8ROW && t_ga.fmt == FMT_Q8ROW && t_wq.cols() == t_ga.cols()) {
+                const bool mv2_fused = M == 1 && !std::getenv("STRATA_VK_NOQG") &&
+                    t_wq.fmt == FMT_Q8ROW && t_ga.fmt == FMT_Q8ROW && t_wq.cols() == t_ga.cols();
+                if (mv2_fused) {
                     vk::Dispatch d;
                     d.barrier = true;
                     d.p = &p_lin_q8_mv2;
@@ -1865,18 +1867,97 @@ struct InkVulkanRunner {
                               vk::Arg::V((int)t_wq.rows()), vk::Arg::V((int)t_ga.rows()),
                               vk::Arg::V((int)t_wq.cols()), vk::Arg::V(M)};
                     ds.push_back(std::move(d));
-                } else {
-                    push_trunk_linear(ds, p + ".attn.wq_du.weight", in_q, vk::Arg::B(b_q), M, -1, true);
-                    push_trunk_linear(ds, p + ".attn.gate_attn.weight", in_q, vk::Arg::B(b_q, (size_t)M * off_gate_in_q_), M, -1, false);
                 }
-                push_trunk_linear(ds, p + ".attn.wk_dv.weight", in_k, vk::Arg::B(b_k_raw), M, -1, false);
-                push_trunk_linear(ds, p + ".attn.wv_dv.weight", in_v, vk::Arg::B(b_v_raw), M, -1, false);
-                push_trunk_linear(ds, p + ".attn.wr_du.weight", in_q, vk::Arg::B(b_r), M, -1, false);
-                push_trunk_linear(ds, p + ".attn.attn_sink_proj.weight", in_q, vk::Arg::B(b_sinks), M, -1, false);
-
+                // M=1: the remaining in3 projections run as <=2 dispatches via the
+                // multi-section cat kernel (per-section weight binding, shared b_in3
+                // x at per-section float offsets, up to 8 output buffers). When
+                // wq/gate are not Q8ROW (non-SWA layers) they join the cat sections.
+                struct CatSec { vk::Arg w; const vk::Arg* xa; const vk::Buffer* yb; size_t yoffB;
+                                int x_fi, sel, yfi, n, fmt; const char* nm; };
+                CatSec secs[8]; int nsec = 0;
+                const vk::Buffer* ybufs[8]; int nyb = 0;
+                int Kcat = 0; bool cat_ok = M == 1 && !std::getenv("STRATA_VK_NOQG");
+                auto cat_add = [&](const char* nm, const vk::Arg& xa, const vk::Buffer& yb,
+                                   size_t yoffB, bool required) {
+                    const std::string fqn = p + nm;
+                    if (!mod->man.has(fqn)) { if (required) cat_ok = false; return; }
+                    if (!cat_ok) return;
+                    const auto& t = mod->man.get(fqn);
+                    const int f = t.fmt == FMT_Q8ROW ? 0 : t.fmt == FMT_F32 ? 1 : t.fmt == FMT_BF16 ? 2 : -1;
+                    const vk::Arg wa = mod->tw(fqn);
+                    if (f < 0 || nsec == 8 || (nsec && (int)t.cols() != Kcat) ||
+                        (wa.off & 3) || (xa.off & 3) || (yoffB & 3) ||
+                        (int)t.cols() < 16 || (int)t.cols() % 4 != 0) { cat_ok = false; return; }
+                    if (!nsec) Kcat = (int)t.cols();
+                    int sel = -1;
+                    for (int i = 0; i < nyb; ++i) if (ybufs[i] == &yb) sel = i;
+                    if (sel < 0) {
+                        if (nyb == 8) { cat_ok = false; return; }
+                        sel = nyb; ybufs[nyb++] = &yb;
+                    }
+                    secs[nsec++] = {wa, &xa, &yb, yoffB, (int)(xa.off / 4), sel, (int)(yoffB / 4), (int)t.rows(), f, nm};
+                };
+                if (mv2_fused) {
+                    // {wq,gate} already emitted via mv2
+                } else {
+                    cat_add(".attn.wq_du.weight",           in_q, b_q,     0,                          true);
+                    cat_add(".attn.gate_attn.weight",       in_q, b_q,     (size_t)M * off_gate_in_q_, true);
+                }
+                cat_add(".attn.wk_dv.weight",           in_k, b_k_raw,   0,                          true);
+                cat_add(".attn.wv_dv.weight",           in_v, b_v_raw,   0,                          true);
+                cat_add(".attn.wr_du.weight",           in_q, b_r,       0,                          true);
+                cat_add(".attn.attn_sink_proj.weight",  in_q, b_sinks,   0,                          true);
                 if (!is_swa) {
-                    push_trunk_linear(ds, p + ".attn.k_sconv.weight_proj", in_k, vk::Arg::B(b_kd_taps), M, -1, false);
-                    push_trunk_linear(ds, p + ".attn.v_sconv.weight_proj", in_v, vk::Arg::B(b_vd_taps), M, -1, false);
+                    cat_add(".attn.k_sconv.weight_proj", in_k, b_kd_taps, 0,                         true);
+                    cat_add(".attn.v_sconv.weight_proj", in_v, b_vd_taps, 0,                         true);
+                }
+                const int cat_max = std::getenv("STRATA_VK_CATMAX") ? atoi(std::getenv("STRATA_VK_CATMAX")) : 8;
+                const int nfu = std::min(nsec, cat_max);
+                if (cat_ok && nfu) {
+                    for (int i = nyb; i < 8; ++i) ybufs[i] = ybufs[0];
+                    for (int s0 = 0; s0 < nfu; s0 += 6) {
+                        const int m = std::min(6, nfu - s0);
+                        int nrows = 0;
+                        for (int j = 0; j < m; ++j) nrows += secs[s0 + j].n;
+                        vk::Dispatch d;
+                        d.barrier = true;
+                        d.p = &p_lin_cat_mv;
+                        d.grid[0] = (uint32_t)((nrows + 31) / 32);
+                        d.tg[0] = 256;
+                        for (int j = 0; j < 6; ++j) d.args.push_back(secs[s0 + std::min(j, m - 1)].w);
+                        d.args.push_back(vk::Arg::B(b_in3));
+                        for (int i = 0; i < 8; ++i) d.args.push_back(vk::Arg::B(*ybufs[i]));
+                        d.args.push_back(vk::Arg::V(m));
+                        d.args.push_back(vk::Arg::V(Kcat));
+                        d.args.push_back(vk::Arg::V(M));
+                        d.args.push_back(vk::Arg::V(nrows));
+                        for (int j = 0; j < m; ++j) {
+                            const CatSec& cs = secs[s0 + j];
+                            d.args.push_back(vk::Arg::V(cs.x_fi));
+                            d.args.push_back(vk::Arg::V((cs.sel << 28) | cs.yfi));
+                            d.args.push_back(vk::Arg::V((cs.fmt << 28) | cs.n));
+                            d.args.push_back(vk::Arg::V(0));
+                        }
+                        ds.push_back(std::move(d));
+                    }
+                    for (int j = nfu; j < nsec; ++j) {
+                        const auto& tj = mod->man.get(p + secs[j].nm);
+                        push_linear(ds, tj, secs[j].w, *secs[j].xa,
+                                    vk::Arg::B(*secs[j].yb, secs[j].yoffB), secs[j].n, Kcat, M, false);
+                    }
+                } else {
+                    if (!mv2_fused) {
+                        push_trunk_linear(ds, p + ".attn.wq_du.weight", in_q, vk::Arg::B(b_q), M, -1, true);
+                        push_trunk_linear(ds, p + ".attn.gate_attn.weight", in_q, vk::Arg::B(b_q, (size_t)M * off_gate_in_q_), M, -1, false);
+                    }
+                    push_trunk_linear(ds, p + ".attn.wk_dv.weight", in_k, vk::Arg::B(b_k_raw), M, -1, false);
+                    push_trunk_linear(ds, p + ".attn.wv_dv.weight", in_v, vk::Arg::B(b_v_raw), M, -1, false);
+                    push_trunk_linear(ds, p + ".attn.wr_du.weight", in_q, vk::Arg::B(b_r), M, -1, false);
+                    push_trunk_linear(ds, p + ".attn.attn_sink_proj.weight", in_q, vk::Arg::B(b_sinks), M, -1, false);
+                    if (!is_swa) {
+                        push_trunk_linear(ds, p + ".attn.k_sconv.weight_proj", in_k, vk::Arg::B(b_kd_taps), M, -1, false);
+                        push_trunk_linear(ds, p + ".attn.v_sconv.weight_proj", in_v, vk::Arg::B(b_vd_taps), M, -1, false);
+                    }
                 }
             }
 

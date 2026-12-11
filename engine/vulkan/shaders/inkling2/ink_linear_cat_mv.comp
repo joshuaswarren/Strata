@@ -1,0 +1,147 @@
+// ink_linear_cat_mv.comp - multi-section concat GEMV: up to 6 tensors of mixed
+// fmt (Q8ROW/F32/BF16), one weight binding per section (offset in descriptor),
+// one x buffer (b_in3) with per-section element offset, up to 8 y buffers
+// (per-section sel). Rows laid contiguously over sections; per-row math is
+// BIT-IDENTICAL to the native fmt mv1 kernels (same lane->element chunking,
+// same dot grouping, same simd_sum reduction). The section is resolved once
+// per row and the whole fmt k-loop is instantiated per section via macro so
+// weight reads compile to direct descriptor loads (native codegen).
+// grid ceil(nrows/32), 256 threads, 4 rows per subgroup.
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer W0I8 { int8_t w0i8[]; };
+layout(set=0, binding=0) readonly buffer W0F  { float w0f[]; };
+layout(set=0, binding=0) readonly buffer W016 { uint16_t w016[]; };
+layout(set=0, binding=1) readonly buffer W1I8 { int8_t w1i8[]; };
+layout(set=0, binding=1) readonly buffer W1F  { float w1f[]; };
+layout(set=0, binding=1) readonly buffer W116 { uint16_t w116[]; };
+layout(set=0, binding=2) readonly buffer W2I8 { int8_t w2i8[]; };
+layout(set=0, binding=2) readonly buffer W2F  { float w2f[]; };
+layout(set=0, binding=2) readonly buffer W216 { uint16_t w216[]; };
+layout(set=0, binding=3) readonly buffer W3I8 { int8_t w3i8[]; };
+layout(set=0, binding=3) readonly buffer W3F  { float w3f[]; };
+layout(set=0, binding=3) readonly buffer W316 { uint16_t w316[]; };
+layout(set=0, binding=4) readonly buffer W4I8 { int8_t w4i8[]; };
+layout(set=0, binding=4) readonly buffer W4F  { float w4f[]; };
+layout(set=0, binding=4) readonly buffer W416 { uint16_t w416[]; };
+layout(set=0, binding=5) readonly buffer W5I8 { int8_t w5i8[]; };
+layout(set=0, binding=5) readonly buffer W5F  { float w5f[]; };
+layout(set=0, binding=5) readonly buffer W516 { uint16_t w516[]; };
+layout(set=0, binding=6) readonly buffer XB { float x[]; };
+layout(set=0, binding=7) writeonly buffer Y0 { float y0[]; };
+layout(set=0, binding=8) writeonly buffer Y1 { float y1[]; };
+layout(set=0, binding=9) writeonly buffer Y2 { float y2[]; };
+layout(set=0, binding=10) writeonly buffer Y3 { float y3[]; };
+layout(set=0, binding=11) writeonly buffer Y4 { float y4[]; };
+layout(set=0, binding=12) writeonly buffer Y5 { float y5[]; };
+layout(set=0, binding=13) writeonly buffer Y6 { float y6[]; };
+layout(set=0, binding=14) writeonly buffer Y7 { float y7[]; };
+layout(push_constant) uniform PC {
+    int nsec; int K; int M; int nrows;
+    ivec4 sec[6];   // per section: (x_fi, ysel<<28|yfi, fmt<<28|n, pad)
+} pc;
+// fmt codes: 0 = FMT_Q8ROW, 1 = FMT_F32, 2 = FMT_BF16
+
+// Whole per-row accumulation for one concrete weight binding triple.
+// Matches the native mv1 kernels element-for-element.
+#define ACC_SEC(WI, WF, W16)                                                     \
+    do {                                                                        \
+        if (fmt == 0) {                                  /* Q8ROW */            \
+            const uint b = uint(n) * 4u + uint(lrow) * uint(K);                 \
+            const int K16 = K >> 4;                                             \
+            for (int k = int(lane); k < K16; k += 32) {                         \
+                const uint k4 = uint(k) * 16;                                   \
+                const uint e = b + k4;                                        \
+                const vec4 x0 = vec4(x[xb+k4],    x[xb+k4+1],  x[xb+k4+2],  x[xb+k4+3]); \
+                const vec4 x1 = vec4(x[xb+k4+4],  x[xb+k4+5],  x[xb+k4+6],  x[xb+k4+7]); \
+                const vec4 x2 = vec4(x[xb+k4+8],  x[xb+k4+9],  x[xb+k4+10], x[xb+k4+11]); \
+                const vec4 x3 = vec4(x[xb+k4+12], x[xb+k4+13], x[xb+k4+14], x[xb+k4+15]); \
+                a += dot(vec4(float(WI[e]),   float(WI[e+1]),  float(WI[e+2]),  float(WI[e+3])),  x0) \
+                   + dot(vec4(float(WI[e+4]), float(WI[e+5]),  float(WI[e+6]),  float(WI[e+7])),  x1) \
+                   + dot(vec4(float(WI[e+8]), float(WI[e+9]),  float(WI[e+10]), float(WI[e+11])), x2) \
+                   + dot(vec4(float(WI[e+12]),float(WI[e+13]), float(WI[e+14]), float(WI[e+15])), x3); \
+            }                                                                   \
+        } else if (fmt == 2) {                           /* BF16 */             \
+            const uint b = uint(lrow) * uint(K);                                \
+            const int K8 = K >> 3;                                              \
+            for (int k = int(lane); k < K8; k += 32) {                          \
+                const uint k2 = uint(k) * 2;                                    \
+                const uint e = b + k2 * 4;                                    \
+                const vec4 x0 = vec4(x[xb+k2*4],   x[xb+k2*4+1], x[xb+k2*4+2], x[xb+k2*4+3]); \
+                const vec4 x1 = vec4(x[xb+k2*4+4], x[xb+k2*4+5], x[xb+k2*4+6], x[xb+k2*4+7]); \
+                a += dot(vec4(bf16_to_f32(uint(W16[e])),   bf16_to_f32(uint(W16[e+1])), \
+                              bf16_to_f32(uint(W16[e+2])), bf16_to_f32(uint(W16[e+3]))), x0) \
+                   + dot(vec4(bf16_to_f32(uint(W16[e+4])), bf16_to_f32(uint(W16[e+5])), \
+                              bf16_to_f32(uint(W16[e+6])), bf16_to_f32(uint(W16[e+7]))), x1); \
+            }                                                                   \
+            if ((K & 4) != 0 && lane == 0u) {                                   \
+                const uint k2 = uint(K8) * 2;                                   \
+                const uint e = b + k2 * 4;                                      \
+                const vec4 x0 = vec4(x[xb+k2*4], x[xb+k2*4+1], x[xb+k2*4+2], x[xb+k2*4+3]); \
+                a += dot(vec4(bf16_to_f32(uint(W16[e])),   bf16_to_f32(uint(W16[e+1])), \
+                              bf16_to_f32(uint(W16[e+2])), bf16_to_f32(uint(W16[e+3]))), x0); \
+            }                                                                   \
+        } else {                                         /* F32 */              \
+            const uint b = uint(lrow) * uint(K);                                \
+            const int K4 = K >> 2;                                              \
+            for (int k = int(lane); k < K4; k += 32) {                          \
+                const uint e4 = uint(k) * 4;                                    \
+                a += dot(vec4(WF[b+e4], WF[b+e4+1], WF[b+e4+2], WF[b+e4+3]),    \
+                         vec4(x[xb+e4], x[xb+e4+1], x[xb+e4+2], x[xb+e4+3]));   \
+            }                                                                   \
+        }                                                                       \
+    } while (false)
+
+float wsc_at(int s, uint i) {
+    if (s == 0) return w0f[i];
+    if (s == 1) return w1f[i];
+    if (s == 2) return w2f[i];
+    if (s == 3) return w3f[i];
+    if (s == 4) return w4f[i];
+    return w5f[i];
+}
+
+void y_store(int sel, uint fi, float v) {
+    if (sel == 0) y0[fi] = v;
+    else if (sel == 1) y1[fi] = v;
+    else if (sel == 2) y2[fi] = v;
+    else if (sel == 3) y3[fi] = v;
+    else if (sel == 4) y4[fi] = v;
+    else if (sel == 5) y5[fi] = v;
+    else if (sel == 6) y6[fi] = v;
+    else y7[fi] = v;
+}
+
+void main() {
+    const uint sg = (gl_LocalInvocationIndex >> 5u), lane = (gl_LocalInvocationIndex & 31u);
+    const int row0 = int(gl_WorkGroupID.x) * 32 + int(sg) * 4;
+    if (row0 >= pc.nrows) return;
+    const int K = pc.K;
+    for (int i = 0; i < 4; ++i) {
+        const int r = row0 + i;
+        if (r >= pc.nrows) break;
+        // resolve section: rows are contiguous over sections in emit order
+        int s = 0, lrow = r;
+        for (int j = 0; j < 5; ++j) {
+            if (j >= pc.nsec - 1) break;
+            const int nj = pc.sec[j].z & 0x0FFFFFFF;
+            if (lrow < nj) break;
+            lrow -= nj; ++s;
+        }
+        const int fmt = pc.sec[s].z >> 28;
+        const int n   = pc.sec[s].z & 0x0FFFFFFF;
+        const uint xb = uint(pc.sec[s].x);
+        float a = 0.0;
+        if (s == 0)      ACC_SEC(w0i8, w0f, w016);
+        else if (s == 1) ACC_SEC(w1i8, w1f, w116);
+        else if (s == 2) ACC_SEC(w2i8, w2f, w216);
+        else if (s == 3) ACC_SEC(w3i8, w3f, w316);
+        else if (s == 4) ACC_SEC(w4i8, w4f, w416);
+        else             ACC_SEC(w5i8, w5f, w516);
+        const float sc = (fmt == 0) ? wsc_at(s, uint(lrow)) : 1.0;
+        const float v = simd_sum(a) * sc;
+        if (lane == 0u) {
+            const int yz = pc.sec[s].y;
+            y_store(yz >> 28, uint(yz & 0x0FFFFFFF) + uint(lrow), v);
+        }
+    }
+}
