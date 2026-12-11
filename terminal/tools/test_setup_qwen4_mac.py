@@ -36,7 +36,11 @@ def fake_tools(ran: list, fail: str | None = None):
         if tool in ("qwen4_strata_to_gguf.py", "qwen4_mtp_strata_to_gguf.py", "qwen4_vision_strata_to_gguf.py"):
             out = Path(cmd[cmd.index("--out") + 1])
             out.parent.mkdir(parents=True, exist_ok=True)
+            existed = out.exists()
             out.write_bytes(b"gguf")
+            if existed:
+                newer = time.time() + 1000                      # a rewrite is newer than every mark the earlier run wrote, whatever the host's mtime granularity or read-back lag
+                os.utime(out, (newer, newer))
         elif tool == "iq_pack.py":
             out = Path(cmd[cmd.index("--out") + 1])
             (out / "tokenizer").mkdir(parents=True, exist_ok=True)
