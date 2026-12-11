@@ -2525,7 +2525,7 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t 
         if (d.indirect)
             rset.insert(((BufferImpl*)d.indirect->handle)->buf);
         if (d.barrier && k && bar_mode != 0) {
-            bool hazard = bar_mode == 2;
+            bool hazard = bar_mode == 2 || d.indirect != nullptr;
             if (!hazard) {
                 for (VkBuffer b : wset)
                     if (pend_r.count(b) || pend_w.count(b)) { hazard = true; break; }
@@ -2541,15 +2541,19 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t 
                     dst_acc |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
                     dst_stg |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
                 }
+                // Buffers the emitted barrier actually covers. The barrier's
+                // execution dependency orders ALL prior commands (pend_r is
+                // consumed), but visibility extends only to the emitted
+                // scope, so uncovered writes must stay pending.
+                VkBufferMemoryBarrier vbs[32];
+                uint32_t nv = 0;
+                bool emitted_all = false;
                 if (buf_bar) {
                     // Per-buffer barriers on exactly the hazardous buffers;
                     // more than the inline cap -> one global barrier instead.
-                    VkBufferMemoryBarrier vbs[32];
-                    uint32_t nv = 0;
-                    bool overflow = false;
                     for (VkBuffer b : wset)
                         if (pend_r.count(b) || pend_w.count(b)) {
-                            if (nv == 32) { overflow = true; break; }
+                            if (nv == 32) { emitted_all = true; break; }
                             auto& vb = vbs[nv++];
                             vb = VkBufferMemoryBarrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
                             vb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -2560,10 +2564,10 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t 
                             vb.offset = 0;
                             vb.size = VK_WHOLE_SIZE;
                         }
-                    if (!overflow)
+                    if (!emitted_all)
                         for (VkBuffer b : rset)
                             if (pend_w.count(b)) {
-                                if (nv == 32) { overflow = true; break; }
+                                if (nv == 32) { emitted_all = true; break; }
                                 auto& vb = vbs[nv++];
                                 vb = VkBufferMemoryBarrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
                                 vb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -2574,26 +2578,24 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t 
                                 vb.offset = 0;
                                 vb.size = VK_WHOLE_SIZE;
                             }
-                    if (overflow) {
-                        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-                        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-                        mb.dstAccessMask = dst_acc;
-                        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                             dst_stg, 0, 1, &mb, 0, nullptr, 0, nullptr);
-                    } else {
-                        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                             dst_stg, 0, 0, nullptr, nv, vbs, 0, nullptr);
-                    }
-                } else {
+                }
+                if (!buf_bar || emitted_all) {
                     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
                     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
                     mb.dstAccessMask = dst_acc;
                     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                          dst_stg, 0, 1, &mb, 0, nullptr, 0, nullptr);
+                    emitted_all = true;
+                } else {
+                    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                         dst_stg, 0, 0, nullptr, nv, vbs, 0, nullptr);
                 }
                 ++bar_kept;
                 pend_r.clear();
-                pend_w.clear();
+                if (emitted_all)
+                    pend_w.clear();
+                else
+                    for (uint32_t j = 0; j < nv; ++j) pend_w.erase(vbs[j].buffer);
             } else {
                 ++bar_skip;
             }
