@@ -116,7 +116,8 @@ struct InkVulkanRunner {
     InkVulkanVision vis;
 
     int lib_codecs = -1, lib_ops = -1, lib_dspark = -1, lib_vis = -1, lib_mpp = -1, lib_dflash2 = -1, lib_moe = -1,
-        lib_moe_pf = -1, lib_moe_m1 = -1, lib_q8vec = -1;
+        lib_moe_pf = -1, lib_moe_m1 = -1, lib_q8vec = -1,
+        lib_moe_u32 = -1, lib_moe_pf_u32 = -1, lib_moe_m1_u32 = -1;
     M5MaxCfg m5;
     InkVulkanDFlash2 df2;
     bool use_dflash2 = false;
@@ -365,14 +366,19 @@ struct InkVulkanRunner {
         p_lin_sk5_mm8   = cx->pipeline(lib_codecs, "ink_linear_sk5_mm8");
         p_lin_sk6_mm8   = cx->pipeline(lib_codecs, "ink_linear_sk6_mm8");
         p_moe_plan      = cx->pipeline(lib_codecs, "ink_moe_plan");
-        p_moe_gu        = cx->pipeline(lib_moe, "ink_moe_gu_situ");
-        p_moe_dn        = cx->pipeline(lib_moe, "ink_moe_dn");
+        const bool moe_u32 = mod->sec4_u32_ok && !std::getenv("STRATA_VK_NOSEC4U32") &&
+                             lib_moe_u32 >= 0 && lib_moe_pf_u32 >= 0 && lib_moe_m1_u32 >= 0;
+        const int lib_moed    = moe_u32 ? lib_moe_u32    : lib_moe;
+        const int lib_moed_pf = moe_u32 ? lib_moe_pf_u32 : lib_moe_pf;
+        const int lib_moed_m1 = moe_u32 ? lib_moe_m1_u32 : lib_moe_m1;
+        p_moe_gu        = cx->pipeline(lib_moed, "ink_moe_gu_situ");
+        p_moe_dn        = cx->pipeline(lib_moed, "ink_moe_dn");
         const bool moe_pf8 = is_apple10 || is_nvidia || cx->device_name().find("GFX1201") != std::string::npos;
-        p_moe_gu_pf     = moe_pf8 ? cx->pipeline(lib_moe_pf, "ink_moe_gu_situ") : p_moe_gu;
-        p_moe_dn_pf     = moe_pf8 ? cx->pipeline(lib_moe_pf, "ink_moe_dn") : p_moe_dn;
+        p_moe_gu_pf     = moe_pf8 ? cx->pipeline(lib_moed_pf, "ink_moe_gu_situ") : p_moe_gu;
+        p_moe_dn_pf     = moe_pf8 ? cx->pipeline(lib_moed_pf, "ink_moe_dn") : p_moe_dn;
         const bool moe_m1 = is_radv || is_nvidia;
-        p_moe_gu_m1     = moe_m1 ? cx->pipeline(lib_moe_m1, "ink_moe_gu_situ") : p_moe_gu;
-        p_moe_dn_m1     = moe_m1 ? cx->pipeline(lib_moe_m1, "ink_moe_dn") : p_moe_dn;
+        p_moe_gu_m1     = moe_m1 ? cx->pipeline(lib_moed_m1, "ink_moe_gu_situ") : p_moe_gu;
+        p_moe_dn_m1     = moe_m1 ? cx->pipeline(lib_moed_m1, "ink_moe_dn") : p_moe_dn;
         p_moe_gu_sk23   = cx->pipeline(lib_codecs, "ink_moe_gu_sk23");
         p_moe_dn_sk23   = cx->pipeline(lib_codecs, "ink_moe_dn_sk23");
         p_moe_gu_sf4    = cx->pipeline(lib_codecs, "ink_moe_gu_sf4");

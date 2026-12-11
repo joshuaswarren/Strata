@@ -352,6 +352,7 @@ struct InkVulkanModel {
     vk::Buffer rel_proj_pad_buf;          // [24 * 16 * 1025] F32 zero-padded col 1024
     vk::Buffer rel_proj_t_f16_buf;        // [24 * 1025 * 16] FP16 transposed (L1-hot for Vulkan 4 FlashAttention-2!)
     std::vector<InkExpertDev> experts;     // [24 * 128] indexed by layer * 128 + expert_id
+    bool sec4_u32_ok = false;  // every expert body_off/dn_off 4-aligned -> u32 sec4 view legal
     std::vector<uint16_t> vram_load_order; // [3072] 3x loop-weighted priority order from Section 3
     double t_load = 0.0;
 
@@ -609,6 +610,10 @@ struct InkVulkanModel {
                       std::to_string(abs_end) + ") does not fit any Vulkan sec4 piece";
                 return false;
             }
+        }
+        sec4_u32_ok = true;
+        for (const auto& e : experts) {
+            if ((e.body_off & 3u) || (e.dn_off & 3u)) { sec4_u32_ok = false; break; }
         }
         if (n_sec4_chunks > 1 || eff_max_buf < hw_max_buf) {
             fprintf(stderr,

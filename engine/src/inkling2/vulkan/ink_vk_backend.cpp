@@ -146,6 +146,12 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
     // this aliases the generic <stem>.spv like the prefill copy does.
     lib_moe_m1 = build(kMoe, (int)(sizeof(kMoe) / sizeof(kMoe[0])), common_src + moe_defs + "#define MOE_TB 1\n" + moe_src);
     if (lib_moe_m1 < 0) { err = "moe m1 GLSL: " + err; return false; }
+    // INK_SEC4_U32 variants: same kernels, sec4 weights read through a u32
+    // view (1 load/word vs 4 byte loads). Runner picks them only when every
+    // expert body_off/dn_off is 4-aligned (mod->sec4_u32_ok).
+    lib_moe_u32    = build(kMoe, (int)(sizeof(kMoe) / sizeof(kMoe[0])), common_src + moe_defs + "#define INK_SEC4_U32 1\n" + moe_src);
+    lib_moe_pf_u32 = build(kMoe, (int)(sizeof(kMoe) / sizeof(kMoe[0])), common_src + moe_defs + "#define INK_SEC4_U32 1\n#define MOE_TB " + moe_pf_tb + "\n" + moe_src);
+    lib_moe_m1_u32 = build(kMoe, (int)(sizeof(kMoe) / sizeof(kMoe[0])), common_src + moe_defs + "#define INK_SEC4_U32 1\n#define MOE_TB 1\n" + moe_src);
     // DSpark greedy draft set (optional - runner gates on lib_dspark >= 0).
     lib_dspark = build(kDspark, (int)(sizeof(kDspark) / sizeof(kDspark[0])), common_src);
     if (lib_dspark < 0) fprintf(stderr, "[ink_vk] dspark GLSL: %s\n", err.c_str());
