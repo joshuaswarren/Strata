@@ -151,7 +151,7 @@ class EndGame(unittest.TestCase):
         def faults(path, start, end, nth):
             if end - start < 1:
                 return None
-            return ("slow", 0.4) if (start == crawler_at and nth == 1) else ("slow", 0.05)        # 16 KiB per 0.4 s against 16 KiB per 0.05 s (a wide gap: Windows waits in 15.6 ms steps)
+            return ("slow", 1.5) if (start == crawler_at and nth == 1) else ("slow", 0.15)        # crawler 10x under the others, who still have work when its first window lands (a loaded runner stretches every sleep and shrinks a narrow gap below CRAWL_FRACTION)
 
         with base.Server(delay=0.0, faults=faults) as srv, \
                 base.small_pieces(DL_RUN=8, CRAWL_WINDOW_S=0.3, CRAWL_FRACTION=0.25, CRAWL_MIN_MEDIAN_BPS=1000, HEDGE_MAX_EXTRA=0), tempfile.TemporaryDirectory() as d:
