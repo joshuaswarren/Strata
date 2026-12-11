@@ -429,15 +429,13 @@ export function createVisualBrowserManager({
       '--no-first-run',
       '--no-default-browser-check',
       '--disable-background-networking',
-      '--disable-component-update',                    // a headless tool browser needs no component downloads
       '--disable-sync',
       '--disable-extensions',
       '--disable-default-apps',
       '--disable-popup-blocking',
       '--mute-audio',
       '--hide-scrollbars',
-      '--no-sandbox',                                  // headless automation convention (Playwright launches this way): sandboxed helpers stalled a hosted macOS runner's first navigation past 95 s (#40 CI - helper sandbox XPC denials, not the updater)
-      ...(process.platform === 'darwin' ? ['--use-mock-keychain', '--password-store=basic'] : []),
+      '--disable-gpu-sandbox',
       'about:blank',
     ];
     const proc = spawn(found.path, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
