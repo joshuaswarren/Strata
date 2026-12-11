@@ -156,7 +156,7 @@ struct InkVulkanRunner {
 
     // Pipelines
     vk::Pipeline p_lin_bf16_mv1, p_lin_bf16_mv, p_lin_bf16_mm8, p_lin_bf16_mm;
-    vk::Pipeline p_lin_q8_mv1, p_lin_q8_mv, p_lin_q8_mm8, p_lin_q8_mm;
+    vk::Pipeline p_lin_q8_mv1, p_lin_q8_mv2, p_lin_q8_mv, p_lin_q8_mm8, p_lin_q8_mm;
     vk::Pipeline p_lin_f32, p_lin_f32_mm, p_lin_f32_exact_mm;
     vk::Pipeline p_lin_sk[9], p_lin_sk5_mm8, p_lin_sk6_mm8;
     vk::Pipeline p_unemb_argmax_q8, p_unemb_argmax_bf16, p_unemb_argmax_sk6, p_argmax_part;
@@ -255,7 +255,10 @@ struct InkVulkanRunner {
     vk::Buffer b_in3;                     // [3, max_batch, 2304] (Q/K/V inputs)
     vk::Buffer b_cat, b_ctrl_gate;        // [max_batch, 4608], [max_batch, 64]
     vk::Buffer b_q, b_k_raw, b_v_raw, b_k, b_v, b_r, b_kd_taps, b_vd_taps;
-    vk::Buffer b_sinks, b_gate_attn, b_attn_out, b_attn_part_o, b_attn_part_ml, b_wo_raw, b_wo;
+    vk::Buffer b_sinks, b_attn_out, b_attn_part_o, b_attn_part_ml, b_wo_raw, b_wo;
+    // wq_du+gate_attn run in one two-binding dispatch (both read b_in3[0]);
+    // gate output lives in b_q at M * off_gate_in_q_.
+    size_t off_gate_in_q_ = 0;
     vk::Buffer b_mlp_in, b_r_logits, b_topk_idx, b_topk_w;
     vk::Buffer b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_meta, b_moe_tiles;
     vk::Buffer b_moe_h, b_moe_yp, b_moe_raw, b_moe_out;
@@ -341,6 +344,7 @@ struct InkVulkanRunner {
         p_lin_bf16_mm8 = cx->pipeline(lib_codecs, "ink_linear_bf16_mm8");
         p_lin_bf16_mm  = cx->pipeline(lib_codecs, "ink_linear_bf16_mm");
         p_lin_q8_mv1   = cx->pipeline(lib_codecs, "ink_linear_q8row_mv1");
+        p_lin_q8_mv2   = cx->pipeline(lib_codecs, "ink_linear_q8row_mv2");
         // RADV binds the INK_Q8ROW_VEC build (+3-4% RX 9070; ~0.5% slower on Borealis). The vec kernel
         // self-guards: K%4!=0 rows take its in-kernel scalar fallback, so no dispatch-side K check is
         // needed. No-shaderc builds load the same <stem>.spv for both libraries = scalar everywhere.
@@ -665,7 +669,8 @@ struct InkVulkanRunner {
         b_cat       = cx->alloc_device(3 * MB * 2 * D * 4);
         b_ctrl_gate = cx->alloc_device(3 * MB * c.gate_rank * 4);
 
-        b_q         = cx->alloc_device(MB * (c.n_head * c.head_dim) * 4);
+        off_gate_in_q_ = (size_t)c.n_head * c.head_dim * 4;   // per-token q stride (bytes)
+        b_q         = cx->alloc_device(2 * (size_t)MB * off_gate_in_q_);   // [q(M) | gate_attn(M)]
         b_k_raw     = cx->alloc_device(MB * (c.n_kv * c.head_dim) * 4);
         b_v_raw     = cx->alloc_device(MB * (c.n_kv * c.head_dim) * 4);
         b_k         = cx->alloc_device(MB * (c.n_kv * c.head_dim) * 4);
@@ -674,7 +679,6 @@ struct InkVulkanRunner {
         b_kd_taps   = cx->alloc_device(MB * 32 * 4);
         b_vd_taps   = cx->alloc_device(MB * 32 * 4);
         b_sinks        = cx->alloc_device(MB * c.n_head * 4);
-        b_gate_attn    = cx->alloc_device(MB * (c.n_head * c.head_dim) * 4);
         b_attn_out     = cx->alloc_device(MB * (c.n_head * c.head_dim) * 4);
         b_attn_part_o  = cx->alloc_device(32ul * c.n_head * 8ul * c.head_dim * 4);
         b_attn_part_ml = cx->alloc_device(32ul * c.n_head * 8ul * 2ul * 4);
@@ -1784,7 +1788,7 @@ struct InkVulkanRunner {
                     dq.barrier = true;
                     dq.p = &p_mpp_split_qrsg; dq.grid[0] = (uint32_t)M; dq.grid[1] = 26; dq.tg[0] = 256;
                     dq.args = {vk::Arg::B(b_mpp_tmp_out, 0), vk::Arg::B(b_q), vk::Arg::B(b_r),
-                               vk::Arg::B(b_sinks), vk::Arg::B(b_gate_attn), vk::Arg::V(st_q)};
+                               vk::Arg::B(b_sinks), vk::Arg::B(b_q, (size_t)M * off_gate_in_q_), vk::Arg::V(st_q)};
                     ds.push_back(std::move(dq));
                 }
                 if (!is_swa) {
@@ -1825,7 +1829,7 @@ struct InkVulkanRunner {
                     dq.barrier = true;
                     dq.p = &p_mpp_split_qrsg; dq.grid[0] = (uint32_t)M; dq.grid[1] = 26; dq.tg[0] = 256;
                     dq.args = {vk::Arg::B(b_mpp_tmp_out, 0), vk::Arg::B(b_q), vk::Arg::B(b_r),
-                               vk::Arg::B(b_sinks), vk::Arg::B(b_gate_attn), vk::Arg::V(st_q)};
+                               vk::Arg::B(b_sinks), vk::Arg::B(b_q, (size_t)M * off_gate_in_q_), vk::Arg::V(st_q)};
                     ds.push_back(std::move(dq));
                 }
                 if (!is_swa) {
@@ -1845,12 +1849,30 @@ struct InkVulkanRunner {
                 }
             } else {
                 // ALL 6-8 projections read from b_in3 and write disjoint outputs -> run 100% CONCURRENTLY on Apple Silicon!
-                push_trunk_linear(ds, p + ".attn.wq_du.weight", in_q, vk::Arg::B(b_q), M, -1, true);
+                // M=1: wq_du + gate_attn in one two-binding dispatch (zero-copy:
+                // both weights bound in place, [q|gate] written contiguously to b_q).
+                const auto& t_wq = mod->man.get(p + ".attn.wq_du.weight");
+                const auto& t_ga = mod->man.get(p + ".attn.gate_attn.weight");
+                if (M == 1 && !std::getenv("STRATA_VK_NOQG") &&
+                    t_wq.fmt == FMT_Q8ROW && t_ga.fmt == FMT_Q8ROW && t_wq.cols() == t_ga.cols()) {
+                    vk::Dispatch d;
+                    d.barrier = true;
+                    d.p = &p_lin_q8_mv2;
+                    d.grid[0] = (uint32_t)((t_wq.rows() + t_ga.rows() + 31) / 32);
+                    d.tg[0] = 256;
+                    d.args = {mod->tw(p + ".attn.wq_du.weight"), mod->tw(p + ".attn.gate_attn.weight"),
+                              in_q, vk::Arg::B(b_q),
+                              vk::Arg::V((int)t_wq.rows()), vk::Arg::V((int)t_ga.rows()),
+                              vk::Arg::V((int)t_wq.cols()), vk::Arg::V(M)};
+                    ds.push_back(std::move(d));
+                } else {
+                    push_trunk_linear(ds, p + ".attn.wq_du.weight", in_q, vk::Arg::B(b_q), M, -1, true);
+                    push_trunk_linear(ds, p + ".attn.gate_attn.weight", in_q, vk::Arg::B(b_q, (size_t)M * off_gate_in_q_), M, -1, false);
+                }
                 push_trunk_linear(ds, p + ".attn.wk_dv.weight", in_k, vk::Arg::B(b_k_raw), M, -1, false);
                 push_trunk_linear(ds, p + ".attn.wv_dv.weight", in_v, vk::Arg::B(b_v_raw), M, -1, false);
                 push_trunk_linear(ds, p + ".attn.wr_du.weight", in_q, vk::Arg::B(b_r), M, -1, false);
                 push_trunk_linear(ds, p + ".attn.attn_sink_proj.weight", in_q, vk::Arg::B(b_sinks), M, -1, false);
-                push_trunk_linear(ds, p + ".attn.gate_attn.weight", in_q, vk::Arg::B(b_gate_attn), M, -1, false);
 
                 if (!is_swa) {
                     push_trunk_linear(ds, p + ".attn.k_sconv.weight_proj", in_k, vk::Arg::B(b_kd_taps), M, -1, false);
@@ -1982,7 +2004,7 @@ struct InkVulkanRunner {
                     d2.p = &p_relpos_gqa_splitk_red;
                     d2.grid[0] = (uint32_t)M; d2.grid[1] = (uint32_t)c.n_head; d2.tg[0] = 128;
                     d2.args = {vk::Arg::B(b_attn_part_o), vk::Arg::B(b_attn_part_ml),
-                               vk::Arg::B(b_sinks), vk::Arg::B(b_gate_attn), vk::Arg::B(b_attn_out)};
+                               vk::Arg::B(b_sinks), vk::Arg::B(b_q, (size_t)M * off_gate_in_q_), vk::Arg::B(b_attn_out)};
                     ds.push_back(std::move(d2));
                 } else {
                     if (use_mpp_attn) {
@@ -2014,7 +2036,7 @@ struct InkVulkanRunner {
                             da.grid[0] = (uint32_t)(M_pad / 32); da.grid[1] = 24; da.tg[0] = 128;
                             da.args = {vk::Arg::B(b_mpp_qh), vk::Arg::B(b_mpp_rh),
                                        vk::Arg::B(mod->rel_proj_t_f16_buf, (size_t)ip * 1025 * 16 * 2),
-                                       vk::Arg::B(b_sinks), vk::Arg::B(b_gate_attn),
+                                       vk::Arg::B(b_sinks), vk::Arg::B(b_q, (size_t)M * off_gate_in_q_),
                                        vk::Arg::B(kv_k[visit]), vk::Arg::B(kv_v[visit]),
                                        vk::Arg::B(b_attn_out), vk::Arg::V(ma),
                                        vk::Arg::B(use_swa_pf_kv ? b_pf_k_f16 : kv_k[visit]),
@@ -2049,7 +2071,7 @@ struct InkVulkanRunner {
                             da.grid[0] = (uint32_t)(M_pad / 32); da.grid[1] = 24; da.tg[0] = 128;
                             da.args = {vk::Arg::B(b_mpp_qh), vk::Arg::B(b_mpp_rh),
                                        vk::Arg::B(mod->rel_proj_t_f16_buf, (size_t)ip * 1025 * 16 * 2),
-                                       vk::Arg::B(b_sinks), vk::Arg::B(b_gate_attn),
+                                       vk::Arg::B(b_sinks), vk::Arg::B(b_q, (size_t)M * off_gate_in_q_),
                                        vk::Arg::B(kv_k[visit]), vk::Arg::B(kv_v[visit]),
                                        vk::Arg::B(b_attn_out), vk::Arg::V(ma)};
                             ds.push_back(std::move(da));
@@ -2080,7 +2102,7 @@ struct InkVulkanRunner {
                             d2.p = &p_relpos_gqa_splitk_red;
                             d2.grid[0] = (uint32_t)M; d2.grid[1] = (uint32_t)c.n_head; d2.tg[0] = 128;
                             d2.args = {vk::Arg::B(b_attn_part_o), vk::Arg::B(b_attn_part_ml),
-                                       vk::Arg::B(b_sinks), vk::Arg::B(b_gate_attn), vk::Arg::B(b_attn_out)};
+                                       vk::Arg::B(b_sinks), vk::Arg::B(b_q, (size_t)M * off_gate_in_q_), vk::Arg::B(b_attn_out)};
                             ds.push_back(std::move(d2));
                         } else {
                             vk::Dispatch da;
@@ -2088,7 +2110,7 @@ struct InkVulkanRunner {
                             da.grid[0] = (uint32_t)M; da.grid[1] = (uint32_t)c.n_head; da.tg[0] = 128;
                             da.args = {vk::Arg::B(b_q), vk::Arg::B(b_r),
                                        vk::Arg::B(mod->rel_proj_t_f16_buf, (size_t)ip * 1025 * 16 * 2),
-                                       vk::Arg::B(b_sinks), vk::Arg::B(b_gate_attn),
+                                       vk::Arg::B(b_sinks), vk::Arg::B(b_q, (size_t)M * off_gate_in_q_),
                                        vk::Arg::B(kv_k[visit]), vk::Arg::B(kv_v[visit]),
                                        vk::Arg::B(b_slot_ids), vk::Arg::B(b_pos),
                                        vk::Arg::B(b_attn_out), vk::Arg::V(aa)};
