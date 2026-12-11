@@ -1,0 +1,14 @@
+// ink_wmma_f32_to_f16.comp - elementwise f32 -> f16 staging for the WMMA
+// q8row path (x must be f16 in device memory for a direct B-operand load;
+// coopMatLoad of the B operand from shared memory miscompiles on RADV).
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer XB { float x[]; };
+layout(set=0, binding=1) writeonly buffer YB { float16_t y[]; };
+layout(push_constant) uniform PC { int n; } pc;
+#extension GL_EXT_shader_16bit_storage : enable
+
+void main() {
+    const uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationIndex;
+    if (int(i) >= pc.n) return;
+    y[i] = float16_t(x[i]);
+}

@@ -179,6 +179,19 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
                            mm_src + moe_defs + moe_src);
         if (lib_moe_mm < 0) fprintf(stderr, "[ink_vk] moe mm GLSL: %s\n", err.c_str());
     }
+
+    // Cooperative-matrix trunk GEMM (VK_KHR_cooperative_matrix, opt-in via
+    // STRATA_VK_WMMA): int8 weights staged to f16 in LDS, x cast f32 -> f16
+    // into a scratch buffer, f32 accumulate over RDNA4 16x16x16 subgroup
+    // tiles on the dense Q8ROW trunk linears. The x cast makes this path
+    // within-f16-tolerance, not bit-exact. (A bf16 x bf16 -> f32 variant was
+    // tried and miscomputes under RADV multi-subgroup workgroups; dropped.)
+    lib_wmma = -1;
+    if (cx->has_cooperative_matrix() && std::getenv("STRATA_VK_WMMA")) {
+        static const char* kWmma[] = { "ink_linear_q8row_wmma", "ink_wmma_f32_to_f16" };
+        lib_wmma = build(kWmma, (int)(sizeof(kWmma) / sizeof(kWmma[0])), common_src);
+        if (lib_wmma < 0) fprintf(stderr, "[ink_vk] wmma GLSL: %s\n", err.c_str());
+    }
     // DSpark greedy draft set (optional - runner gates on lib_dspark >= 0).
     lib_dspark = build(kDspark, (int)(sizeof(kDspark) / sizeof(kDspark[0])), common_src);
     if (lib_dspark < 0) fprintf(stderr, "[ink_vk] dspark GLSL: %s\n", err.c_str());
