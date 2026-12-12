@@ -1,0 +1,112 @@
+// ink_moe_gudn.comp - fused MoE gate/up+situ + down projection. grid (ceil(n/MOE_TB), n_uniq).
+// One workgroup owns one (expert, token-tile): computes all 1152 gu rows into shared acts,
+// then all 1152 dn row-pairs reading the shared acts. Row math is IDENTICAL to
+// ink_moe_gu_situ + ink_moe_dn (same per-lane partials and simd_sum order -> bit-exact).
+layout(local_size_x = 512) in;
+layout(set=0, binding=1) readonly buffer ExB { uint8_t exb[]; };
+layout(set=0, binding=3) readonly buffer UExp { int uexp[]; };
+layout(set=0, binding=4) readonly buffer UOff { int uoff[]; };
+layout(set=0, binding=5) readonly buffer UCnt { int ucnt[]; };
+layout(set=0, binding=6) readonly buffer PairL { int pair_list[]; };
+layout(set=0, binding=7) readonly buffer Meta { uint meta[]; };
+layout(set=0, binding=9) writeonly buffer YP { float y_pairs[]; };
+layout(set=0, binding=10) readonly buffer TK { float topk_w_f[]; };
+
+shared float s_act[1152 * MOE_TB];
+
+void main() {
+    const int yy = int(gl_WorkGroupID.y);
+    if (yy >= int(meta[0])) return;
+    const int e = uexp[yy], off = uoff[yy], n = ucnt[yy];
+    const int t0 = int(gl_WorkGroupID.x) * MOE_TB;
+    if (t0 >= n) return;
+    const uint sg = (gl_LocalInvocationIndex >> 5u), lane = (gl_LocalInvocationIndex & 31u);
+    const int nsg = int(gl_NumSubgroups);
+
+    const uint gu_code = ED_GU(exb, e);
+    const uint dn_code = ED_DN(exb, e);
+    const int c = int(ED_CHUNK(exb, e));
+    const uint body = ED_BODY(exb, e);
+    const uint dn_off = ED_DNOFF(exb, e);
+    const bool is_sk_dn = (dn_code != 15u && dn_code != 16u && dn_code != 20u);
+
+    const int mm = min(MOE_TB, n - t0);
+    uint pid[MOE_TB], tk[MOE_TB];
+    for (int i = 0; i < MOE_TB; ++i) {
+        const uint p = i < mm ? uint(pair_list[off + t0 + i]) : 0u;
+        pid[i] = p; tk[i] = p >> 3;
+    }
+
+    // ---- phase A: gate/up + situ (rows sg, sg+8, ... serially; same lane math as gu_situ) ----
+    for (int r = int(sg); r < 1152; r += nsg) {
+        const float inv_sq = is_sk_dn ? (1.0 / SEC4HF(c, body + uint(2 * r))) : 1.0;
+        float ag[MOE_TB], au[MOE_TB];
+        for (int i = 0; i < MOE_TB; ++i) { ag[i] = 0.0; au[i] = 0.0; }
+#ifdef INK_MOE_SKONLY
+        sk_w13(c, body, r, int(gu_code), tk, mm, int(lane), ag, au);
+#elif defined(INK_MOE_S4SK)
+        if (gu_code == 15u) sf4_w13(c, body, r, tk, mm, int(lane), ag, au);
+        else sk_w13(c, body, r, int(gu_code), tk, mm, int(lane), ag, au);
+#else
+        if (gu_code == 15u) sf4_w13(c, body, r, tk, mm, int(lane), ag, au);
+        else if (gu_code == 16u) mx8_w13(c, body, r, tk, mm, int(lane), ag, au);
+        else if (gu_code == 20u) gguf_w13(c, body, r, tk, mm, int(lane), ag, au);
+        else sk_w13(c, body, r, int(gu_code), tk, mm, int(lane), ag, au);
+#endif
+        for (int i = 0; i < MOE_TB; ++i) {
+            if (i >= mm) break;
+            const float g = simd_sum(ag[i]);
+            const float u = simd_sum(au[i]);
+            if (lane == 0) s_act[i * 1152 + r] = situ_act(g, u) * inv_sq;
+        }
+    }
+    barrier();
+
+    // ---- phase B: down projection reading shared acts (same lane math as moe_dn) ----
+    const float outer = SEC4F32(c, body + 8) / SEC4F32(c, body + 12);
+    const uint p_base = body + dn_off;
+    const uint s_base = p_base + 1327104;
+    for (int rp = int(sg); rp < 1152; rp += nsg) {
+        const uint p0b = p_base + uint(2 * rp) * 576;
+        const uint p1b = p_base + uint(2 * rp + 1) * 576;
+        const uint s0b = s_base + uint(2 * rp) * 72;
+        const uint s1b = s_base + uint(2 * rp + 1) * 72;
+        float a0[MOE_TB], a1[MOE_TB];
+        for (int i = 0; i < MOE_TB; ++i) { a0[i] = 0.0; a1[i] = 0.0; }
+        if (dn_code == 15u) {
+            for (int b = int(lane); b < 72; b += 32) {
+                const float sc0 = ops_fp8_e4m3_to_f32(uint(S4B(c, s0b + uint(b)))) * outer;
+                const float sc1 = ops_fp8_e4m3_to_f32(uint(S4B(c, s1b + uint(b)))) * outer;
+                const uvec2 b0 = uvec2(SEC4U32(c, p0b + uint(b) * 8), SEC4U32(c, p0b + uint(b) * 8 + 4));
+                const uvec2 b1 = uvec2(SEC4U32(c, p1b + uint(b) * 8), SEC4U32(c, p1b + uint(b) * 8 + 4));
+                const vec4 w00 = sf4_e2m1x4(b0.x), w01 = sf4_e2m1x4_hi(b0.x);
+                const vec4 w02 = sf4_e2m1x4(b0.y), w03 = sf4_e2m1x4_hi(b0.y);
+                const vec4 w10 = sf4_e2m1x4(b1.x), w11 = sf4_e2m1x4_hi(b1.x);
+                const vec4 w12 = sf4_e2m1x4(b1.y), w13 = sf4_e2m1x4_hi(b1.y);
+                const uint col = uint(b) * 16;
+                for (int i = 0; i < MOE_TB; ++i) {
+                    if (i >= mm) break;
+                    const vec4 x0 = vec4(s_act[i*1152 + col], s_act[i*1152 + col+1u], s_act[i*1152 + col+2u], s_act[i*1152 + col+3u]);
+                    const vec4 x1 = vec4(s_act[i*1152 + col+4u], s_act[i*1152 + col+5u], s_act[i*1152 + col+6u], s_act[i*1152 + col+7u]);
+                    const vec4 x2 = vec4(s_act[i*1152 + col+8u], s_act[i*1152 + col+9u], s_act[i*1152 + col+10u], s_act[i*1152 + col+11u]);
+                    const vec4 x3 = vec4(s_act[i*1152 + col+12u], s_act[i*1152 + col+13u], s_act[i*1152 + col+14u], s_act[i*1152 + col+15u]);
+                    const float d0 = dot(w00, x0) + dot(w01, x1) + dot(w02, x2) + dot(w03, x3);
+                    const float d1 = dot(w10, x0) + dot(w11, x1) + dot(w12, x2) + dot(w13, x3);
+                    a0[i] = fma(sc0, d0, a0[i]);
+                    a1[i] = fma(sc1, d1, a1[i]);
+                }
+            }
+        }
+        for (int i = 0; i < MOE_TB; ++i) {
+            if (i >= mm) break;
+            const float v0 = simd_sum(a0[i]);
+            const float v1 = simd_sum(a1[i]);
+            if (lane == 0) {
+                const float rw = topk_w_f[pid[i]];
+                const uint yb = pid[i] * 2304 + uint(2 * rp);
+                y_pairs[yb] = v0 * rw;
+                y_pairs[yb + 1] = v1 * rw;
+            }
+        }
+    }
+}
