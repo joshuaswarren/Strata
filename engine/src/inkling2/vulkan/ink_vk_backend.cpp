@@ -175,15 +175,21 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
     // after #version. Optional: toolchains without the extension leave the
     // lib at -1 and the runner keeps the situ path.
     {
-        static const char* kMoeMm[] = { "ink_moe_gu_mm_gen", "ink_moe_dn_mm_gen" };
+        // IntelMesa (Xe2/BMG) advertises only M8xN16xK16 subgroup coopmat
+        // tiles - an unadvertised M16 request silently mis-lowers (KLD 0.6185
+        // vs CPU fp32 on B60). The _m8 stems carry a self-contained M8 .comp
+        // plus a checked-in .spv, so no-shaderc builds get the fix too.
+        static const char* kMoeMm[]  = { "ink_moe_gu_mm_gen", "ink_moe_dn_mm_gen" };
+        static const char* kMoeMm8[] = { "ink_moe_gu_mm_m8",  "ink_moe_dn_mm_m8"  };
+        const bool mm8 = cx->driver_id() == vk::Context::kDriverIntelMesa;
         std::string mm_src = common_src;
         const size_t vp = mm_src.find('\n');
         if (vp != std::string::npos)
             mm_src.insert(vp + 1,
                           "#extension GL_KHR_cooperative_matrix : require\n"
                           "#extension GL_KHR_memory_scope_semantics : require\n");
-        lib_moe_mm = build(kMoeMm, (int)(sizeof(kMoeMm) / sizeof(kMoeMm[0])),
-                           mm_src + moe_defs + moe_src);
+        const char* const* mm_names = mm8 ? kMoeMm8 : kMoeMm;
+        lib_moe_mm = build(mm_names, 2, mm_src + moe_defs + moe_src);
         if (lib_moe_mm < 0) fprintf(stderr, "[ink_vk] moe mm GLSL: %s\n", err.c_str());
     }
 

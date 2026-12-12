@@ -410,8 +410,9 @@ struct InkVulkanRunner {
         p_moe_dn_sk4    = cx->pipeline(lib_codecs, "ink_moe_dn_sk4");
         p_moe_gu_sk5    = cx->pipeline(lib_codecs, "ink_moe_gu_sk5");
         p_moe_dn_sk5    = cx->pipeline(lib_codecs, "ink_moe_dn_sk5");
-        p_moe_gu_mm_gen = lib_moe_mm >= 0 ? cx->pipeline(lib_moe_mm, "ink_moe_gu_mm_gen") : vk::Pipeline{};
-        p_moe_dn_mm_gen = lib_moe_mm >= 0 ? cx->pipeline(lib_moe_mm, "ink_moe_dn_mm_gen") : vk::Pipeline{};
+        const bool mm_m8 = is_intel_mesa;  // ANV supports only M8xN16xK16 coopmat tiles
+        p_moe_gu_mm_gen = lib_moe_mm >= 0 ? cx->pipeline(lib_moe_mm, mm_m8 ? "ink_moe_gu_mm_m8" : "ink_moe_gu_mm_gen") : vk::Pipeline{};
+        p_moe_dn_mm_gen = lib_moe_mm >= 0 ? cx->pipeline(lib_moe_mm, mm_m8 ? "ink_moe_dn_mm_m8" : "ink_moe_dn_mm_gen") : vk::Pipeline{};
 
         // Cooperative-matrix trunk GEMM (VK_KHR_cooperative_matrix, opt-in
         // via STRATA_VK_WMMA): gated on the driver feature + lib build.
@@ -2491,7 +2492,9 @@ struct InkVulkanRunner {
                     const char* e0 = std::getenv("STRATA_VK_MOE_MM");
                     if (e) return std::atoi(e);
                     if (e0) return (e0[0] == '1') ? 3 : 0;
-                    return is_borealis ? 3 : 0;
+                    // IntelMesa opt-in: M8 tile variant is KLD-parity verified on B60
+                    // (+20% prefill, decode bit-exact). M16 stays elsewhere.
+                    return (is_borealis || cx->driver_id() == vk::Context::kDriverIntelMesa) ? 3 : 0;
                 }();
                 const bool use_mm_gu = (mm_sel & 1) && cx->has_cooperative_matrix() && lib_moe_mm >= 0 && M >= 48 &&
                                        ((layer_gu_mask[ip] | layer_dn_mask[ip]) & ~mm_supp) == 0;
