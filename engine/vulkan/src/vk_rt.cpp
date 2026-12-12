@@ -470,10 +470,19 @@ uint64_t Context::physical_memory_bytes() const {
     return (uint64_t)sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE);
 }
 uint64_t Context::recommended_working_set() const {
-    uint64_t total = 0;
-    for (uint32_t h = 0; h < impl_->mem_props.memoryHeapCount; ++h)
-        total = std::max(total, (uint64_t)impl_->mem_props.memoryHeaps[h].size);
-    return total;
+    // Discrete GPUs report a large host/GTT heap next to real VRAM; sizing
+    // against it inflates every working-set consumer (auto-ctx, mpp trunk,
+    // want_chunk, residency reporting) far past what the device holds.
+    // Prefer the largest DEVICE_LOCAL heap when one exists; UMA parts keep
+    // the largest-heap answer (their single heap is device-local anyway).
+    uint64_t local = 0, total = 0;
+    for (uint32_t h = 0; h < impl_->mem_props.memoryHeapCount; ++h) {
+        const VkMemoryHeap& hp = impl_->mem_props.memoryHeaps[h];
+        total = std::max(total, (uint64_t)hp.size);
+        if (hp.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+            local = std::max(local, (uint64_t)hp.size);
+    }
+    return local ? local : total;
 }
 uint64_t Context::max_buffer_length() const { return impl_->max_storage_range; }
 
