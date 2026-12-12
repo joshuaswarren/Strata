@@ -112,7 +112,7 @@ class Flow(Base):
                 seen["verify"].append(cur["verify_percent"])
             seen["files"].update(f["state"] for f in cur["files"])
             return cur if cur["state"] == "done" else None
-        done = wait_for(poll)
+        done = wait_for(poll, timeout=60)                          # a loaded Windows runner took 20 s+ for ~4 s of fake-child work
         self.assertEqual(done["percent"], 100)
         self.assertEqual(done["done_bytes"], done["total_bytes"], 4_000_000)
         self.assertIn("downloading", seen["phases"])

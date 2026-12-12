@@ -587,6 +587,7 @@ class UsageSuite(unittest.TestCase):
     def test_a_server_without_pictures_gives_a_skip(self):
         class NoVision(StreamFake):
             def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))   # an answer with the request body unread makes Windows reset the socket - the client sees a reset, not the 400
                 raw = b'{"error": "this server has no picture reader"}'
                 self.send_response(400)
                 self.send_header("Content-Length", str(len(raw)))

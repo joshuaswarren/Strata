@@ -14,7 +14,7 @@ from unittest import mock
 
 import pytest
 
-LINUX_VIEW = ("setup", "strata_mcp")
+LINUX_VIEW = ("setup", "strata_mcp", "strata_control.drafter_source")
 
 
 class _SysView:

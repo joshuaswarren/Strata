@@ -156,11 +156,21 @@ class StopR3(unittest.TestCase):
         return host
 
     def test_exit_code_one_with_the_port_going_free_is_a_stop(self):
-        probe = socket.socket()
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-        probe.listen(1)
-        threading.Timer(1.0, probe.close).start()                 # the engine under the server lets go of its port a second later
+        port, probe = 0, None
+        for _ in range(20):
+            probe = socket.socket()
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=1.5).close()
+            except ConnectionRefusedError:
+                break                                            # refused: bound, never listening — the port is let go
+            except OSError:
+                pass                                             # timed out: a Windows reserved port range drops SYNs instead of refusing — try another
+            probe.close()
+        else:
+            self.skipTest("no loopback port answered a connect with a refusal")
+        self.addCleanup(probe.close)
         out = self.host(1, port)._stop_child()
         self.assertTrue(out["ok"], out)
         self.assertEqual((out["state"], out["exit_code"], out["server_exit_code"]), ("stopped", 0, 1))

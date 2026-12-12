@@ -92,12 +92,12 @@ def build_package(parent: Path, version: str, *, engine_source: str = GOOD_ENGIN
     if WINDOWS:
         entry = "strata-hy4.cmd" if shape == "hy4" else "strata.cmd"
         (src / entry).write_bytes(f'@echo off\r\n"{sys.executable}" "%~dp0engine_main.py" %*\r\n'.encode())
-        library = "cudart64_13.dll" if backend == "cuda" else family["library"]
+        library = "cudart64_13.dll" if backend == "cuda" else ("sycl8.dll" if backend == "sycl" else family["library"])
     else:
         entry = "strata-hy4" if shape == "hy4" else "strata"
         (src / entry).write_text(f'#!/bin/sh\nexec "{sys.executable}" "$(dirname "$0")/engine_main.py" "$@"\n')
         (src / entry).chmod(0o755)
-        library = "libcudart.so.13" if backend == "cuda" else family["library"]
+        library = "libcudart.so.13" if backend == "cuda" else ("libsycl.so.8" if backend == "sycl" else family["library"])
     if not WINDOWS and backend == "metal":
         # package_engine.py refuses a macOS package with no picture reader (#3697), so a Mac stub carries one
         reader = src / "strata-vision"
