@@ -82646,6 +82646,39 @@
    "note": "[auto] on unless set to 0 (src/prefill/prefill.cpp:2011); rollback wording at code; name first appears in v0.1.45",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_VK_MOE_FUSED",
+   "backends": [
+    "vulkan"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/vulkan/ink_vk_runner.h",
+     "line": 2626,
+     "backend": "vulkan",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-12",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-12",
+   "status": "opt-in",
+   "owner": "w9D",
+   "note": "opt-in: fuse MoE gu+situ+dn into one dispatch per layer for M==1 decode on pure-sf4 dn layers; acts stay in shared memory, bit-exact ordered math, reduce8 unchanged",
+   "retire_after": "",
+   "retired_in": ""
   }
  ],
  "launch_settings": [

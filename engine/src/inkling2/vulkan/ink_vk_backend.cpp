@@ -94,6 +94,7 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
     };
     // sec4-array MoE pair (needs ink_moe_common prelude).
     static const char* kMoe[] = { "ink_moe_gu_situ", "ink_moe_dn" };
+    static const char* kMoeM1[] = { "ink_moe_gu_situ", "ink_moe_dn", "ink_moe_gudn" };
     // DSpark greedy-draft set (tree/beam4/comb/top512 variants unported - gated off).
     static const char* kDspark[] = {
         "dspark_mix_taps", "dspark_ctx_kv_store", "dspark_init_block_bf16",
@@ -184,7 +185,7 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
     // M=1 decode copy with one token per weight pass (MOE_TB 1): drops the 4-token register
     // block; M=1 decode measured +7% on RADV GFX1201 and +4% on an RTX 5060 Ti. Without shaderc
     // this aliases the generic <stem>.spv like the prefill copy does.
-    lib_moe_m1 = build(kMoe, (int)(sizeof(kMoe) / sizeof(kMoe[0])), common_src + moe_defs + "#define MOE_TB 1\n" + moe_src);
+    lib_moe_m1 = build(kMoeM1, (int)(sizeof(kMoeM1) / sizeof(kMoeM1[0])), common_src + moe_defs + "#define MOE_TB 1\n" + moe_src);
     if (lib_moe_m1 < 0) { err = "moe m1 GLSL: " + err; return false; }
     // Codec-specialized copies of the situ pair. The generic kernel inlines all four
     // codec decode bodies behind a runtime switch (sf4/mx8/gguf/sk); on RADV GFX1201 the
