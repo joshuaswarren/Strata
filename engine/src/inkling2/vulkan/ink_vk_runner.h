@@ -471,15 +471,16 @@ struct InkVulkanRunner {
         p_moe_dn_sk4    = cx->pipeline(lib_codecs, "ink_moe_dn_sk4");
         p_moe_gu_sk5    = cx->pipeline(lib_codecs, "ink_moe_gu_sk5");
         p_moe_dn_sk5    = cx->pipeline(lib_codecs, "ink_moe_dn_sk5");
-        p_moe_gu_mm_gen = lib_moe_mm >= 0 ? cx->pipeline(lib_moe_mm, "ink_moe_gu_mm_gen") : vk::Pipeline{};
-        p_moe_dn_mm_gen = lib_moe_mm >= 0 ? cx->pipeline(lib_moe_mm, "ink_moe_dn_mm_gen") : vk::Pipeline{};
+        const bool mm16 = cx->has_cooperative_matrix16();
+        p_moe_gu_mm_gen = lib_moe_mm >= 0 ? cx->pipeline(lib_moe_mm, mm16 ? "ink_moe_gu_mm_gen" : "ink_moe_gu_mm8_gen") : vk::Pipeline{};
+        p_moe_dn_mm_gen = lib_moe_mm >= 0 ? cx->pipeline(lib_moe_mm, mm16 ? "ink_moe_dn_mm_gen" : "ink_moe_dn_mm8_gen") : vk::Pipeline{};
 
         // Cooperative-matrix trunk GEMM (VK_KHR_cooperative_matrix, opt-in
         // via STRATA_VK_WMMA): gated on the driver feature + lib build.
-        use_q8_wmma = cx->has_cooperative_matrix16() && lib_wmma >= 0 &&
+        use_q8_wmma = (cx->has_cooperative_matrix16() || cx->has_cooperative_matrix8()) && lib_wmma >= 0 &&
                       !std::getenv("STRATA_VK_NOQ8WMMA");
         if (use_q8_wmma)
-            p_lin_q8_wmma = cx->pipeline(lib_wmma, "ink_linear_q8row_wmma");
+            p_lin_q8_wmma = cx->pipeline(lib_wmma, cx->has_cooperative_matrix16() ? "ink_linear_q8row_wmma" : "ink_linear_q8row_wmma8");
         if (use_q8_wmma) {
             p_wmma_f2h = cx->pipeline(lib_wmma, "ink_wmma_f32_to_f16");
             // xf16 scratch: max_batch x 4608 f16 (covers every Q8ROW K here; larger K falls back to mv).
@@ -2591,9 +2592,9 @@ struct InkVulkanRunner {
                     if (e0) return (e0[0] == '1') ? 3 : 0;
                     return is_borealis ? 3 : 0;
                 }();
-                const bool use_mm_gu = (mm_sel & 1) && cx->has_cooperative_matrix16() && lib_moe_mm >= 0 && M >= 48 &&
+                const bool use_mm_gu = (mm_sel & 1) && (cx->has_cooperative_matrix16() || cx->has_cooperative_matrix8()) && lib_moe_mm >= 0 && M >= 48 &&
                                        ((layer_gu_mask[ip] | layer_dn_mask[ip]) & ~mm_supp) == 0;
-                const bool use_mm_dn = (mm_sel & 2) && cx->has_cooperative_matrix16() && lib_moe_mm >= 0 && M >= 48 &&
+                const bool use_mm_dn = (mm_sel & 2) && (cx->has_cooperative_matrix16() || cx->has_cooperative_matrix8()) && lib_moe_mm >= 0 && M >= 48 &&
                                        ((layer_gu_mask[ip] | layer_dn_mask[ip]) & ~mm_supp) == 0;
                 if (use_mm_gu) {
                     {

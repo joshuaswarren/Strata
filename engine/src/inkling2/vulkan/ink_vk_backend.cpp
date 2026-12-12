@@ -250,16 +250,17 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
     // must precede the prelude's declarations, so they are spliced in right
     // after #version. Optional: toolchains without the extension leave the
     // lib at -1 and the runner keeps the situ path.
-    if (cx->has_cooperative_matrix16()) {
+    if (cx->has_cooperative_matrix16() || cx->has_cooperative_matrix8()) {
         static const char* kMoeMm[] = { "ink_moe_gu_mm_gen", "ink_moe_dn_mm_gen" };
+        static const char* kMoeMm8[] = { "ink_moe_gu_mm8_gen", "ink_moe_dn_mm8_gen" };
+        const char** mm_names = cx->has_cooperative_matrix16() ? kMoeMm : kMoeMm8;
         std::string mm_src = common_src;
         const size_t vp = mm_src.find('\n');
         if (vp != std::string::npos)
             mm_src.insert(vp + 1,
                           "#extension GL_KHR_cooperative_matrix : require\n"
                           "#extension GL_KHR_memory_scope_semantics : require\n");
-        lib_moe_mm = build(kMoeMm, (int)(sizeof(kMoeMm) / sizeof(kMoeMm[0])),
-                           mm_src + moe_defs + moe_src);
+        lib_moe_mm = build(mm_names, 2, mm_src + moe_defs + moe_src);
         if (lib_moe_mm < 0) fprintf(stderr, "[ink_vk] moe mm GLSL: %s\n", err.c_str());
     }
 
@@ -274,6 +275,9 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
     if (cx->has_cooperative_matrix16() && (std::getenv("STRATA_VK_WMMA") || wmma_borealis)) {
         static const char* kWmma[] = { "ink_linear_q8row_wmma", "ink_wmma_f32_to_f16" };
         lib_wmma = build(kWmma, (int)(sizeof(kWmma) / sizeof(kWmma[0])), common_src);
+    } else if (cx->has_cooperative_matrix8() && std::getenv("STRATA_VK_WMMA")) {
+        static const char* kWmma8[] = { "ink_linear_q8row_wmma8", "ink_wmma_f32_to_f16" };
+        lib_wmma = build(kWmma8, (int)(sizeof(kWmma8) / sizeof(kWmma8[0])), common_src);
         if (lib_wmma < 0) fprintf(stderr, "[ink_vk] wmma GLSL: %s\n", err.c_str());
     }
     // DSpark greedy draft set (optional - runner gates on lib_dspark >= 0).
