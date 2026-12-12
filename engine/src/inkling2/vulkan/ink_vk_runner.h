@@ -131,6 +131,7 @@ struct InkVulkanRunner {
     bool is_apple10 = false;
     bool is_radv = false;                 // AMD RADV: INK_Q8ROW_VEC build of ink_linear_q8row_mv measured faster
     bool is_nvidia = false;               // NVIDIA: decode overlap on by default (overlap_ok)
+    bool is_borealis = false;             // Borealis (asahi Apple GPUs): decode overlap on by default (overlap_ok)
     bool use_mpp = false, use_mpp_trunk_f16 = false, use_mpp_trunk_i8 = false, use_dspark_f16 = false;
     int mpp_decomp_cap = 0;
 
@@ -320,6 +321,7 @@ struct InkVulkanRunner {
         is_apple10 = cx->has_family_apple(10);
         is_radv = cx->device_name().find("RADV") != std::string::npos;
         is_nvidia = cx->device_name().find("NVIDIA") != std::string::npos;
+        is_borealis = cx->driver_name().find("Borealis") != std::string::npos;
         max_slots = std::max(1, std::min(64, slots));
         df2_slot_off.assign((size_t)max_slots, 0);
         df2_hw_ok = M5MaxCfg::hardware_matches(cx->device_name(), cx->has_family_apple(10), cx->supports_vulkan4(), cx->gpu_core_count(), cx->physical_memory_bytes());
@@ -2914,7 +2916,8 @@ struct InkVulkanRunner {
 
     // Single-slot decode may overlap: while token N runs, the tape for N+1 (same slot, pos+1) is recorded.
     // A call that matches the prediction submits that tape; any other call discards it.
-    // STRATA_VK_OVERLAP=1 / 0 forces it on / off. Unset, it is on where it was measured faster (NVIDIA, RADV).
+    // STRATA_VK_OVERLAP=1 / 0 forces it on / off. Unset, it is on where it was measured faster (NVIDIA, RADV,
+    // Borealis: Apple M5 Pro Inkling-2-Mini SQ-10 decode 36.5 -> 37.3 tps).
     bool overlap_ok(const InkBatchStep& step) const {
         static const int forced = [] {
             const char* e = std::getenv("STRATA_VK_OVERLAP");
@@ -2925,7 +2928,7 @@ struct InkVulkanRunner {
             return (pe && pe[0] == '1') || std::getenv("INK_VK_DSLIST") || std::getenv("INK_VK_STEPDUMP") ||
                    std::getenv("INK_VK_VISIT_DUMP") || std::getenv("INK_VK_PREFIX");
         }();
-        const bool on = forced >= 0 ? forced == 1 : (is_nvidia || is_radv);
+        const bool on = forced >= 0 ? forced == 1 : (is_nvidia || is_radv || is_borealis);
         return on && !debug_env && step.M == 1 && !step.is_tree && !step.capture_taps && step.is_img.empty() &&
                !(m5.active && m5.use_flat_tape);
     }

@@ -169,6 +169,7 @@ public:
 
     std::string device_name() const;
     int driver_id() const;          // VK_KHR_driver_properties driverID as int (0 if unknown)
+    std::string driver_name() const; // VK_KHR_driver_properties driverName ("" if unknown)
 
     // Driver IDs as ints, resolved against the Vulkan SDK enum at compile
     // time in vk_rt.cpp so callers never include vulkan.h.
