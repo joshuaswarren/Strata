@@ -29,6 +29,14 @@ void main() {
             pid[i] = i < mm ? uint(pair_list[off + t0 + i]) : 0u;
             a0[i] = 0.0; a1[i] = 0.0;
         }
+#ifdef INK_MOE_SKONLY
+        sk_w2(c, body, dn_off, rp, int(dn_code), pid, mm, int(lane), a0, a1);
+#elif defined(INK_MOE_S4SK)
+        if (dn_code == 15u)
+            sf4_w2(c, body, dn_off, rp, pid, mm, int(lane), a0, a1);
+        else
+            sk_w2(c, body, dn_off, rp, int(dn_code), pid, mm, int(lane), a0, a1);
+#else
         if (dn_code == 15u)
             sf4_w2(c, body, dn_off, rp, pid, mm, int(lane), a0, a1);
         else if (dn_code == 16u)
@@ -37,6 +45,7 @@ void main() {
             gguf_w2(c, body, dn_off, rp, pid, mm, int(lane), a0, a1);
         else
             sk_w2(c, body, dn_off, rp, int(dn_code), pid, mm, int(lane), a0, a1);
+#endif
         for (int i = 0; i < MOE_TB; ++i) {
             if (i >= mm) break;
             const float v0 = simd_sum(a0[i]);
