@@ -117,7 +117,10 @@ struct InkVulkanRunner {
 
     int lib_codecs = -1, lib_ops = -1, lib_dspark = -1, lib_vis = -1, lib_mpp = -1, lib_dflash2 = -1, lib_moe = -1,
         lib_moe_pf = -1, lib_moe_m1 = -1, lib_q8vec = -1, lib_moe_mm = -1, lib_wmma = -1;
-    int lib_moe_var_m1[2] = {-1, -1};
+    int lib_moe_var_m1[6] = {-1, -1, -1, -1, -1, -1};
+    bool var_s4[6] = {false, false, false, false, false, false};
+    int var_f[6] = {0, 0, 0, 0, 0, 0};
+    std::string var_def[6];
     M5MaxCfg m5;
     InkVulkanDFlash2 df2;
     bool use_dflash2 = false;
@@ -176,8 +179,8 @@ struct InkVulkanRunner {
     // means the 4-token register block is dead weight. Bound on RADV GFX1201 (M=1 decode +7%) and
     // NVIDIA (RTX 5060 Ti decode +4%), byte-identical dumps; elsewhere these alias the 4-token pipelines.
     vk::Pipeline p_moe_gu_m1, p_moe_dn_m1;
-    vk::Pipeline p_moe_gu_var_m1[2], p_moe_dn_var_m1[2];
-    bool moe_var_ok[2] = {false, false};
+    vk::Pipeline p_moe_gu_var_m1[6], p_moe_dn_var_m1[6];
+    bool moe_var_ok[6] = {false, false, false, false, false, false};
     // 128 experts, top 8: an expert gets M * 8 / 128 tokens on average, so the 8-token block fills from M 128.
     static constexpr int kMoePfMinM = 128;
     vk::Pipeline p_moe_gu_sf4, p_moe_dn_sf4, p_moe_gu_mx8, p_moe_dn_mx8;
@@ -389,7 +392,7 @@ struct InkVulkanRunner {
                             ((is_intel_mesa || is_borealis) && !(moem1_env && moem1_env[0] == char(49)));
         p_moe_gu_m1     = moe_m1 ? cx->pipeline(lib_moe_m1, "ink_moe_gu_situ") : p_moe_gu;
         p_moe_dn_m1     = moe_m1 ? cx->pipeline(lib_moe_m1, "ink_moe_dn") : p_moe_dn;
-        for (int vi = 0; vi < 2; ++vi) {
+        for (int vi = 0; vi < 6; ++vi) {
             moe_var_ok[vi] = lib_moe_var_m1[vi] >= 0;
             if (!moe_var_ok[vi]) continue;
             p_moe_gu_var_m1[vi] = moe_m1 && lib_moe_var_m1[vi] >= 0 ? cx->pipeline(lib_moe_var_m1[vi], "ink_moe_gu_situ") : p_moe_gu_m1;
@@ -2545,10 +2548,17 @@ struct InkVulkanRunner {
                             const vk::Pipeline* pg = M == 1 ? &p_moe_gu_m1 : M >= kMoePfMinM ? &p_moe_gu_pf : &p_moe_gu;
                             // Variants win at decode M==1 (+11.5% tps on RADV GFX1201);
                             // at M>=2 they regress ~7% (measured), so only m1 picks them.
-                            if (M == 1 && gm && !(gm & ((1u << 15) | (1u << 16) | (1u << 20))) && moe_var_ok[1])
-                                pg = &p_moe_gu_var_m1[1];
-                            else if (M == 1 && gm && !(gm & ((1u << 16) | (1u << 20))) && moe_var_ok[0])
-                                pg = &p_moe_gu_var_m1[0];
+                            if (M == 1 && gm && !(gm & ((1u << 16) | (1u << 20)))) {
+                                int pick = (gm & (1u << 15)) ? 0 : 1;
+                                const uint32_t skb = gm & 0x1FCu;
+                                if (skb && !(skb & (skb - 1u))) {
+                                    const bool s4 = (gm & (1u << 15)) != 0;
+                                    int F = 0; for (uint32_t t = skb; t > 1u; t >>= 1) ++F;
+                                    for (int vi = 2; vi < 6; ++vi)
+                                        if (moe_var_ok[vi] && var_s4[vi] == s4 && var_f[vi] == F) { pick = vi; break; }
+                                }
+                                if (moe_var_ok[pick]) pg = &p_moe_gu_var_m1[pick];
+                            }
                             d.p = pg; d.ind_off = 2 * sizeof(uint32_t);
                         }
                         d.tg[0] = 256; d.indirect = &b_moe_meta;
@@ -2593,10 +2603,17 @@ struct InkVulkanRunner {
                         {
                             const uint32_t dm = layer_dn_mask[ip];
                             const vk::Pipeline* pd = M == 1 ? &p_moe_dn_m1 : M >= kMoePfMinM ? &p_moe_dn_pf : &p_moe_dn;
-                            if (M == 1 && dm && !(dm & ((1u << 15) | (1u << 16) | (1u << 20))) && moe_var_ok[1])
-                                pd = &p_moe_dn_var_m1[1];
-                            else if (M == 1 && dm && !(dm & ((1u << 16) | (1u << 20))) && moe_var_ok[0])
-                                pd = &p_moe_dn_var_m1[0];
+                            if (M == 1 && dm && !(dm & ((1u << 16) | (1u << 20)))) {
+                                int pick = (dm & (1u << 15)) ? 0 : 1;
+                                const uint32_t skb = dm & 0x1FCu;
+                                if (skb && !(skb & (skb - 1u))) {
+                                    const bool s4 = (dm & (1u << 15)) != 0;
+                                    int F = 0; for (uint32_t t = skb; t > 1u; t >>= 1) ++F;
+                                    for (int vi = 2; vi < 6; ++vi)
+                                        if (moe_var_ok[vi] && var_s4[vi] == s4 && var_f[vi] == F) { pick = vi; break; }
+                                }
+                                if (moe_var_ok[pick]) pd = &p_moe_dn_var_m1[pick];
+                            }
                             d.p = pd; d.ind_off = 2 * sizeof(uint32_t);
                         }
                         d.tg[0] = 256; d.indirect = &b_moe_meta;
