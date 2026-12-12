@@ -159,6 +159,9 @@ void mx8_w13(int c, uint body, int r, uint tk[MOE_TB], int mm, int lane,
 // sk_w13_chunk<F>: F is the gu_code (2..8). gu rows at body+2304, rowb = 9*SB
 void sk_w13(int c, uint body, int r, int F, uint tk[MOE_TB], int mm, int lane,
             inout float ag[MOE_TB], inout float au[MOE_TB]) {
+#ifdef INK_SK_F
+    F = INK_SK_F;
+#endif
     const uint SB = uint(sk_sb_bytes(F));
     const uint rowb = 9u * SB;
     const uint gu = body + 2304;
@@ -262,6 +265,9 @@ void mx8_w2(int c, uint body, uint dn_off, int rp, uint pid[MOE_TB], int mm, int
 
 void sk_w2(int c, uint body, uint dn_off, int rp, int F, uint pid[MOE_TB], int mm, int lane,
            inout float a0[MOE_TB], inout float a1[MOE_TB]) {
+#ifdef INK_SK_F
+    F = INK_SK_F;
+#endif
     const uint SB = uint(sk_sb_bytes(F));
     const uint pr = body + dn_off + uint(rp) * 9u * SB;
     for (int unit = lane; unit < 288; unit += 32) {

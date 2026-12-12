@@ -197,6 +197,12 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
         const int npl = mod->man.c.n_phys, nex = mod->man.c.n_experts;
         const uint32_t kNoSk = (1u << 15) | (1u << 16) | (1u << 20), kS4Sk = (1u << 16) | (1u << 20);
         bool need_sk = false, need_s4 = false;
+        // Slots 2..5 hold F-pinned variants (INK_SK_F=<codec>): a layer whose sk
+        // codecs are a single F gets the runtime-F switch in sk_w13/sk_w2 folded
+        // to a literal (sk_sb_bytes + the SK_W8 branch tree constant-fold; the dn
+        // kernel measured -9.6% dispatch ms on RADV GFX1201). Dispatch only picks
+        // a pinned slot when the layer mask proves every sk expert shares that F.
+        int nvar = 2;
         for (int il = 0; il < npl; ++il) {
             uint32_t gm = 0, dm = 0;
             for (int e = 0; e < nex; ++e) {
@@ -208,14 +214,30 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
                 if (!m) continue;
                 if (!(m & kNoSk)) need_sk = true;
                 else if (!(m & kS4Sk)) need_s4 = true;
+                if (m & kS4Sk) continue;
+                const uint32_t skb = m & 0x1FCu;
+                if (!skb || (skb & (skb - 1u))) continue;
+                const bool s4 = (m & (1u << 15)) != 0;
+                int F = 0; for (uint32_t t = skb; t > 1u; t >>= 1) ++F;
+                bool have = false;
+                for (int vi = 2; vi < nvar; ++vi)
+                    if (var_s4[vi] == s4 && var_f[vi] == F) { have = true; break; }
+                if (!have && nvar < 6) {
+                    var_s4[nvar] = s4; var_f[nvar] = F;
+                    var_def[nvar] = std::string(s4 ? "#define INK_MOE_S4SK 1\n"
+                                                   : "#define INK_MOE_SKONLY 1\n")
+                                  + "#define INK_SK_F " + std::to_string(F) + "\n";
+                    ++nvar;
+                }
             }
         }
-        static const char* kVarDef[2] = { "#define INK_MOE_S4SK 1\n", "#define INK_MOE_SKONLY 1\n" };
+        var_def[0] = "#define INK_MOE_S4SK 1\n";
+        var_def[1] = "#define INK_MOE_SKONLY 1\n";
         const bool need[2] = { need_s4 || need_sk, need_sk };
-        for (int vi = 0; vi < 2; ++vi) {
-            if (!need[vi]) continue;
+        for (int vi = 0; vi < nvar; ++vi) {
+            if (vi < 2 && !need[vi]) continue;
             lib_moe_var_m1[vi] = build(kMoe, (int)(sizeof(kMoe) / sizeof(kMoe[0])),
-                                       common_src + moe_defs + kVarDef[vi] + "#define MOE_TB 1\n" + moe_src);
+                                       common_src + moe_defs + var_def[vi] + "#define MOE_TB 1\n" + moe_src);
             if (lib_moe_var_m1[vi] < 0)
                 fprintf(stderr, "[ink_vk] moe codec-variant %d GLSL: %s\n", vi, err.c_str());
         }
