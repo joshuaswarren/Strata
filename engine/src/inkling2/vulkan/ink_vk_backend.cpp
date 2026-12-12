@@ -285,6 +285,11 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
     } else if (cx->has_cooperative_matrix8() && std::getenv("STRATA_VK_WMMA")) {
         static const char* kWmma8[] = { "ink_linear_q8row_wmma8", "ink_wmma_f32_to_f16" };
         lib_wmma = build(kWmma8, (int)(sizeof(kWmma8) / sizeof(kWmma8[0])), common_src);
+        // IntelMesa 8x16x16 tile (no 16x16x16 cap on ANV; the M16 stem was
+        // mis-lowered there): opt-in STRATA_VK_WMMA only, like the m8 MoE stem.
+    } else if (cx->has_cooperative_matrix8x16() && std::getenv("STRATA_VK_WMMA")) {
+        static const char* kWmmaM8[] = { "ink_linear_q8row_wmma_m8", "ink_wmma_f32_to_f16" };
+        lib_wmma = build(kWmmaM8, 2, common_src);
         if (lib_wmma < 0) fprintf(stderr, "[ink_vk] wmma GLSL: %s\n", err.c_str());
     }
     // DSpark greedy draft set (optional - runner gates on lib_dspark >= 0).

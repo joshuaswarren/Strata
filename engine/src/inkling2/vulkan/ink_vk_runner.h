@@ -484,10 +484,13 @@ struct InkVulkanRunner {
 
         // Cooperative-matrix trunk GEMM (VK_KHR_cooperative_matrix, opt-in
         // via STRATA_VK_WMMA): gated on the driver feature + lib build.
-        use_q8_wmma = (cx->has_cooperative_matrix16() || cx->has_cooperative_matrix8()) && lib_wmma >= 0 &&
+        use_q8_wmma = (cx->has_cooperative_matrix16() || cx->has_cooperative_matrix8() ||
+                       cx->has_cooperative_matrix8x16()) && lib_wmma >= 0 &&
                       !std::getenv("STRATA_VK_NOQ8WMMA");
         if (use_q8_wmma)
-            p_lin_q8_wmma = cx->pipeline(lib_wmma, cx->has_cooperative_matrix16() ? "ink_linear_q8row_wmma" : "ink_linear_q8row_wmma8");
+            p_lin_q8_wmma = cx->pipeline(lib_wmma,
+                cx->has_cooperative_matrix16() ? "ink_linear_q8row_wmma" :
+                cx->has_cooperative_matrix8x16() ? "ink_linear_q8row_wmma_m8" : "ink_linear_q8row_wmma8");
         if (use_q8_wmma) {
             p_wmma_f2h = cx->pipeline(lib_wmma, "ink_wmma_f32_to_f16");
             // xf16 scratch: max_batch x 4608 f16 (covers every Q8ROW K here; larger K falls back to mv).
@@ -1353,7 +1356,8 @@ struct InkVulkanRunner {
                     ds.push_back(std::move(dc));
                 }
                 d.p = &p_lin_q8_wmma;
-                d.grid[0] = (uint32_t)((N + 15) / 16);
+                const int wm_nt = (cx->driver_id() == vk::Context::kDriverIntelMesa) ? 8 : 16;
+                d.grid[0] = (uint32_t)((N + wm_nt - 1) / wm_nt);
                 d.grid[1] = (uint32_t)((M + 15) / 16);
                 d.tg[0] = 32;
                 d.args = {w_arg, vk::Arg::B(b_xf16, 0), y_arg, vk::Arg::V(N), vk::Arg::V(K), vk::Arg::V(M)};
