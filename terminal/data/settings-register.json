@@ -81818,6 +81818,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_VK_QRCLIP_FUSE",
+   "backends": [
+    "vulkan"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/vulkan/ink_vk_runner.h",
+     "line": 569,
+     "backend": "vulkan",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "engine/vulkan",
+   "note": "[auto] opt-in M=1 dependent-chain fusion: folds ink_qr_clip_tau into ink_relpos_sink_gqa (ink_relpos_sink_gqa_clip); drops 1 dispatch + 1 launch per layer",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_VK_S4SK",
    "backends": [
     "vulkan"

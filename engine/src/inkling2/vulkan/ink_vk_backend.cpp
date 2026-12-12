@@ -71,7 +71,7 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
         "ink_ctrl_gf_64", "ink_embed_bf16", "ink_embed_q8row", "ink_kv_commit_pf_swa",
         "ink_kv_norm_store_f16", "ink_kv_norm_store_pf_swa_f16", "ink_moe_red8_sconv_add",
         "ink_qr_clip_tau", "ink_relpos_gqa_splitk", "ink_relpos_gqa_splitk_reduce",
-        "ink_relpos_sink_gqa", "ink_rms_norm", "ink_router_topk8", "ink_router_topk8_plan_m1",
+        "ink_relpos_sink_gqa", "ink_relpos_sink_gqa_clip", "ink_rms_norm", "ink_router_topk8", "ink_router_topk8_plan_m1",
         "ink_sconv4_attn_res", "ink_sconv4_multi", "ink_sconv4_prefill_commit",
         "ink_sconv4_prefill_single", "ink_softcap_f32",
         "ink_sconv4_tree", "ink_sconv4_attn_res_tree", "ink_sconv4_mlp_add_tree",

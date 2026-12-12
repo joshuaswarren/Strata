@@ -172,6 +172,7 @@ struct InkVulkanRunner {
     uint64_t pf_wbase[64]{};
     int pf_maxn[64]{};
     bool pf_fuse = false;
+    bool qrclip_fuse = false;
     vk::Pipeline p_lin_sk[9], p_lin_sk5_mm8, p_lin_sk6_mm8;
     vk::Pipeline p_unemb_argmax_q8, p_unemb_argmax_bf16, p_unemb_argmax_sk6, p_argmax_part;
     vk::Pipeline p_unemb_argmax_m_q8, p_unemb_argmax_m_bf16, p_unemb_argmax_m_sk6, p_argmax_part_m;
@@ -205,7 +206,7 @@ struct InkVulkanRunner {
     vk::Pipeline p_sconv4_multi, p_sconv4_attn_res, p_moe_red8_sconv_add, p_sconv4_pf, p_sconv4_pf_commit;
     vk::Pipeline p_sconv4_tree, p_sconv4_attn_res_tree, p_sconv4_mlp_add_tree, p_sconv4_tree_commit;
     vk::Pipeline p_qr_clip_tau, p_kv_store_f16, p_kv_store_tree_f16, p_kv_tree_commit_f16;
-    vk::Pipeline p_relpos_gqa, p_relpos_gqa_splitk, p_relpos_gqa_splitk_red, p_relpos_tree_gqa_splitk;
+    vk::Pipeline p_relpos_gqa, p_relpos_gqa_clip, p_relpos_gqa_splitk, p_relpos_gqa_splitk_red, p_relpos_tree_gqa_splitk;
     // the same three decode attention kernels with the FP8 KV read (M5 Max fast mode only; built from lib_ops_fp8, see ops_load_kv4)
     vk::Pipeline p_relpos_gqa_fp8, p_relpos_gqa_splitk_fp8, p_relpos_tree_gqa_splitk_fp8;
     int lib_ops_fp8 = -1;
@@ -566,6 +567,8 @@ struct InkVulkanRunner {
         p_top128_part         = cx->pipeline(lib_ops, "ink_logits_top128_part");
         p_top128_red          = cx->pipeline(lib_ops, "ink_logits_top128_reduce");
         p_relpos_gqa          = cx->pipeline(lib_ops, "ink_relpos_sink_gqa");
+        p_relpos_gqa_clip     = cx->pipeline(lib_ops, "ink_relpos_sink_gqa_clip");
+        qrclip_fuse = p_relpos_gqa_clip.handle != nullptr && std::getenv("STRATA_VK_QRCLIP_FUSE");
         p_relpos_gqa_splitk   = cx->pipeline(lib_ops, "ink_relpos_gqa_splitk");
         p_relpos_gqa_splitk_red = cx->pipeline(lib_ops, "ink_relpos_gqa_splitk_reduce");
         p_relpos_tree_gqa_splitk = cx->pipeline(lib_ops, "ink_relpos_tree_gqa_splitk");
@@ -2052,6 +2055,10 @@ struct InkVulkanRunner {
                 for (int m = 1; m < M; ++m) if (step.pos[m] != step.pos[0] + m) { use_mpp_attn = false; break; }
             }
             const bool use_swa_pf_kv = (is_swa && use_mpp_attn && m5.active && m5.use_swa_intrachunk);
+            const int splitk_min_p_ = is_apple10 ? 64 : 256;
+            int max_p_ = 0;
+            for (int m = 0; m < M; ++m) if (step.pos[m] > max_p_) max_p_ = step.pos[m];
+            const bool fuse_clip = qrclip_fuse && !is_tree && !kv_is_fp8 && !use_mpp_attn && M <= 32 && max_p_ < splitk_min_p_;
             {
                 int C_kv = 1024, has_dyn = is_swa ? 0 : 1, swa_i = is_swa ? 1 : 0;
                 push_sconv(b_k_raw, sc_lbase + InkVulkanModel::kSconvKOff, b_kd_taps, sc_hist_k[visit], sc_ring_k[visit], b_k, C_kv, has_dyn, true);
@@ -2064,7 +2071,7 @@ struct InkVulkanRunner {
                 dqr.args = {vk::Arg::B(b_q), mod->tw(p + ".attn.q_l2_clip.scale"),
                             vk::Arg::B(b_r), mod->tw(p + ".attn.rel_l2_clip.scale"),
                             vk::Arg::B(b_pos), vk::Arg::V(swa_i)};
-                ds.push_back(std::move(dqr));
+                if (!fuse_clip) ds.push_back(std::move(dqr));
 
                 if (is_tree) {
                     vk::Dispatch dkv;
@@ -2225,14 +2232,19 @@ struct InkVulkanRunner {
                             ds.push_back(std::move(d2));
                         } else {
                             vk::Dispatch da;
-                            da.p = kv_is_fp8 ? &p_relpos_gqa_fp8 : &p_relpos_gqa;
+                            da.p = kv_is_fp8 ? &p_relpos_gqa_fp8 : (fuse_clip ? &p_relpos_gqa_clip : &p_relpos_gqa);
                             da.grid[0] = (uint32_t)M; da.grid[1] = (uint32_t)c.n_head; da.tg[0] = 128;
                             da.args = {vk::Arg::B(b_q), vk::Arg::B(b_r),
                                        vk::Arg::B(mod->rel_proj_t_f16_buf, (size_t)ip * 1025 * 16 * 2),
                                        vk::Arg::B(b_sinks), vk::Arg::B(b_gate_attn),
                                        vk::Arg::B(kv_k[visit]), vk::Arg::B(kv_v[visit]),
                                        vk::Arg::B(b_slot_ids), vk::Arg::B(b_pos),
-                                       vk::Arg::B(b_attn_out), vk::Arg::V(aa)};
+                                       vk::Arg::B(b_attn_out)};
+                            if (fuse_clip) {
+                                da.args.push_back(mod->tw(p + ".attn.q_l2_clip.scale"));
+                                da.args.push_back(mod->tw(p + ".attn.rel_l2_clip.scale"));
+                            }
+                            da.args.push_back(vk::Arg::V(aa));
                             ds.push_back(std::move(da));
                         }
                     }
