@@ -1,0 +1,44 @@
+// ink_linear_q8row_wmma_m8.comp - M8 variant for IntelMesa (ANV advertises
+// only M8xN16xK16 subgroup tiles; M16 silently mis-lowers - see mm_m8).
+// grid (ceil(N/8), ceil(M/16)), 32 thr = 1 subgroup per WG (RADV: coopMatLoad
+// with a nonzero element offset into shared memory miscomputes, so each WG
+// stages its own A tile at offset 0). A = (int8 w[n][k] * wsc[n]) staged f16;
+// B = x^T column-major KxM f16 direct from device memory (pre-converted by
+// ink_wmma_f32_to_f16). C[n][m] stores column-major -> y[m][n].
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_EXT_shader_16bit_storage : enable
+layout(local_size_x = 32) in;
+layout(set=0, binding=0) readonly buffer WB { int8_t w[]; };
+layout(set=0, binding=0) readonly buffer WBS { float wsc[]; };
+layout(set=0, binding=1) readonly buffer XB { float16_t x[]; };
+layout(set=0, binding=2) writeonly buffer YB { float y[]; };
+layout(push_constant) uniform PC { int N; int K; int M; } pc;
+shared float16_t a_lds[128];
+
+void main() {
+    const int lane = int(gl_LocalInvocationIndex & 31u);
+    const int mTile = int(gl_WorkGroupID.y) * 16;
+    const int nTile = int(gl_WorkGroupID.x) * 8;
+    if (nTile >= pc.N) return;
+    const uint qb = uint(pc.N) * 4;
+    coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> acc =
+        coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+    for (int k0 = 0; k0 < pc.K; k0 += 16) {
+        barrier();
+        for (int e = int(lane); e < 128; e += 32) {
+            const int an = e >> 4, ak = e & 15;
+            a_lds[e] = float16_t(
+                float(w[qb + uint(nTile + an) * uint(pc.K) + uint(k0 + ak)]) * wsc[nTile + an]);
+        }
+        barrier();
+        coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> a;
+        coopMatLoad(a, a_lds, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+        coopMatLoad(b, x, uint(mTile) * uint(pc.K) + uint(k0), uint(pc.K),
+                    gl_CooperativeMatrixLayoutColumnMajor);
+        acc = coopMatMulAdd(a, b, acc);
+    }
+    coopMatStore(acc, y, uint(mTile) * uint(pc.N) + uint(nTile), uint(pc.N),
+                 gl_CooperativeMatrixLayoutColumnMajor);
+}

@@ -202,8 +202,9 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
     lib_wmma = -1;
     const bool wmma_borealis = cx->driver_name().find("Borealis") != std::string::npos;
     if (cx->has_cooperative_matrix() && (std::getenv("STRATA_VK_WMMA") || wmma_borealis)) {
-        static const char* kWmma[] = { "ink_linear_q8row_wmma", "ink_wmma_f32_to_f16" };
-        lib_wmma = build(kWmma, (int)(sizeof(kWmma) / sizeof(kWmma[0])), common_src);
+        static const char* kWmma[]  = { "ink_linear_q8row_wmma",    "ink_wmma_f32_to_f16" };
+        static const char* kWmma8[] = { "ink_linear_q8row_wmma_m8", "ink_wmma_f32_to_f16" };
+        lib_wmma = build(cx->driver_id() == vk::Context::kDriverIntelMesa ? kWmma8 : kWmma, 2, common_src);
         if (lib_wmma < 0) fprintf(stderr, "[ink_vk] wmma GLSL: %s\n", err.c_str());
     }
     // DSpark greedy draft set (optional - runner gates on lib_dspark >= 0).
