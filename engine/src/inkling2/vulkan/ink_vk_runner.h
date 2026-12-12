@@ -134,6 +134,7 @@ struct InkVulkanRunner {
     static uint64_t df2_bytes_estimate(int slots) { return (1118ull << 20) + (uint64_t)std::max(1, slots) * (43ull << 20); }
     bool is_apple10 = false;
     bool is_radv = false;                 // AMD RADV: INK_Q8ROW_VEC build of ink_linear_q8row_mv measured faster
+    bool is_radv_gfx1201 = false;         // RADV on Navi 48 (RX 9070): MoE-mm + Q8ROW WMMA measured faster at prefill
     bool is_nvidia = false;               // NVIDIA: decode overlap on by default (overlap_ok)
     bool is_borealis = false;             // Borealis (asahi Apple GPUs): decode overlap on by default (overlap_ok)
     bool use_mpp = false, use_mpp_trunk_f16 = false, use_mpp_trunk_i8 = false, use_dspark_f16 = false;
@@ -339,6 +340,7 @@ struct InkVulkanRunner {
         }
         is_apple10 = cx->has_family_apple(10);
         is_radv = cx->device_name().find("RADV") != std::string::npos;
+        is_radv_gfx1201 = is_radv && cx->device_name().find("GFX1201") != std::string::npos;
         is_nvidia = cx->device_name().find("NVIDIA") != std::string::npos;
         is_borealis = cx->driver_name().find("Borealis") != std::string::npos;
         max_slots = std::max(1, std::min(64, slots));
@@ -1339,7 +1341,7 @@ struct InkVulkanRunner {
                 d.grid[0] = (uint32_t)((N + 15) / 16);
                 d.tg[0] = 256;
             } else if (use_q8_wmma && (N & 15) == 0 && (K & 15) == 0 &&
-                       (M & 15) == 0 && K <= 4608) {
+                       (M & 15) == 0 && K <= 4608 && (!is_radv || M >= 48)) {
                 // WMMA tile path (RDNA4 16x16x16): x -> xf16 first (the B
                 // operand must come from device memory on this driver), then
                 // one subgroup per workgroup computes a 16x16 N x M tile.
@@ -1353,6 +1355,7 @@ struct InkVulkanRunner {
                     ds.push_back(std::move(dc));
                 }
                 d.p = &p_lin_q8_wmma;
+                d.barrier = true;  // b_xf16 was just written by the f2h cast
                 d.grid[0] = (uint32_t)((N + 15) / 16);
                 d.grid[1] = (uint32_t)((M + 15) / 16);
                 d.tg[0] = 32;
@@ -2588,8 +2591,9 @@ struct InkVulkanRunner {
                 }
                 // Cooperative-matrix tiled kernels (gen port: sf4/mx8/sk; GGUF stays situ).
                 // Metal's M>=48 path. Default on Borealis: SQ-10 prefill 124 -> 284 ppts
-                // (+129%) on Apple M5 Pro (G17S B1), ids bit-exact. Perf-neutral vs the TB16
-                // situ pair on RADV GFX1201 (measured 464 vs 473 ppts @512), off elsewhere.
+                // (+129%) on Apple M5 Pro (G17S B1), ids bit-exact. On RADV GFX1201 now
+                // measured faster as well (Inkling-2-Mini pf2048 524.6 vs 459.9 ppts, +14%;
+                // pf512 504 vs 460, +10%; decode ids identical) -> default-on on RADV too.
                 // STRATA_VK_MOE_MM=1/0 forces on/off; STRATA_VK_MOE_MM_SEL=1|2|3 selects gu|dn|both.
                 // STRATA_VK_MOE_MM_MIN_M overrides the M threshold. On Borealis the
                 // generic situ MoE pair intermittently device-losts (Asahi VM
@@ -2605,7 +2609,8 @@ struct InkVulkanRunner {
                     if (e0) return (e0[0] == '1') ? 3 : 0;
                     // IntelMesa opt-in: M8 tile variant is KLD-parity verified on B60
                     // (+20% prefill, decode bit-exact). M16 stays elsewhere.
-                    return (is_borealis || cx->driver_id() == vk::Context::kDriverIntelMesa) ? 3 : 0;
+                    return (is_borealis || is_radv_gfx1201 ||
+                            cx->driver_id() == vk::Context::kDriverIntelMesa) ? 3 : 0;
                 }();
                 static const int mm_min_m = [this] {
                     const char* e = std::getenv("STRATA_VK_MOE_MM_MIN_M");
