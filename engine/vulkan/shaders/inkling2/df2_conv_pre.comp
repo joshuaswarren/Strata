@@ -1,0 +1,23 @@
+// df2_conv_pre.comp - 2-tap group-16 dynamic causal conv, pre-sublayer.
+// grid (8, 9, 1), 256 threads (channel = wg.y * 256 + tid).
+// Port of ink_metal_dflash2.metal:df2_conv_pre.
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer XN { float xn[]; };    // [8, 2304]
+layout(set=0, binding=1) readonly buffer DN { float dyn[]; };   // [8, 576]
+layout(set=0, binding=2) readonly buffer BS { float base[]; };  // [4, 2304]
+layout(set=0, binding=3) writeonly buffer CO { float c_out[]; };// [8, 2304]
+
+void main() {
+    const int r = int(gl_WorkGroupID.x);
+    const int c = int(gl_WorkGroupID.y) * 256 + int(gl_LocalInvocationIndex);
+    if (c >= DF2_H) return;
+    const int t = r & 7;
+    const int g = c >> 4;
+    const float w0 = base[c] + dyn[uint(r) * uint(DF2_DYN) + uint(g)];
+    float v = w0 * xn[uint(r) * uint(DF2_H) + uint(c)];
+    if (t > 0) {
+        const float w1 = base[uint(DF2_H) + uint(c)] + dyn[uint(r) * uint(DF2_DYN) + 144u + uint(g)];
+        v = fma(w1, xn[uint(r - 1) * uint(DF2_H) + uint(c)], v);
+    }
+    c_out[uint(r) * uint(DF2_H) + uint(c)] = v;
+}

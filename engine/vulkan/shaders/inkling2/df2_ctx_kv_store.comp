@@ -1,0 +1,37 @@
+// df2_ctx_kv_store.comp - store projected K/V [R, 2048] into the per-slot
+// ring[slot][layer][pos % DF2_RING][1024] (f16). Applies per-head RMSNorm
+// (k_norm) + NeoX half-split RoPE(theta) to K; V is a raw f16 store.
+// grid (R, 8, 1), 64 threads (each thread owns pair (d, d+64)).
+// Port of ink_metal_dflash2.metal:df2_ctx_kv_store.
+layout(local_size_x = 64) in;
+layout(set=0, binding=0) readonly buffer KV { float kv_in[]; };      // [R, 2048]
+layout(set=0, binding=1) readonly buffer KN { float knorm[]; };      // [128]
+layout(set=0, binding=2) writeonly buffer RK { float16_t ring_k[]; };// [slots, RING, 1024]
+layout(set=0, binding=3) writeonly buffer RV { float16_t ring_v[]; };
+layout(set=0, binding=4) readonly buffer SL { int slots[]; };        // [R]
+layout(set=0, binding=5) readonly buffer PB { int pos_buf[]; };      // [R]
+layout(push_constant) uniform PC { int row0; float theta; } pc;
+
+void main() {
+    const int r = int(gl_WorkGroupID.x), h = int(gl_WorkGroupID.y);
+    const uint tid = gl_LocalInvocationIndex;
+    const int m = pc.row0 + r;
+    const int slot = slots[m];
+    const int pos = pos_buf[m];
+    const int cell = pos % DF2_RING;
+    const uint kbase = uint(r) * 2048u + uint(h) * 128u;
+    const uint vbase = kbase + 1024u;
+    const float k0 = kv_in[kbase + tid];
+    const float k1 = kv_in[kbase + 64u + tid];
+    const float ss = k0 * k0 + k1 * k1;
+    const float inv = inversesqrt(ops_tg_sum(ss, tid, 64u) * (1.0 / 128.0) + DF2_EPS);
+    const float x0 = k0 * inv * knorm[tid];
+    const float x1 = k1 * inv * knorm[tid + 64u];
+    const float ang = float(pos) * pow(pc.theta, -float(2u * tid) * (1.0 / 128.0));
+    const float cs = cos(ang), sn = sin(ang);
+    const uint dst = (uint(slot) * uint(DF2_RING) + uint(cell)) * uint(DF2_KV) + uint(h) * 128u;
+    ring_k[dst + tid]       = float16_t(x0 * cs - x1 * sn);
+    ring_k[dst + 64u + tid] = float16_t(x1 * cs + x0 * sn);
+    ring_v[dst + tid]       = float16_t(kv_in[vbase + tid]);
+    ring_v[dst + 64u + tid] = float16_t(kv_in[vbase + 64u + tid]);
+}

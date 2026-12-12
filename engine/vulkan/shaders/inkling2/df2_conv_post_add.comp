@@ -1,0 +1,23 @@
+// df2_conv_post_add.comp - 2-tap group-16 dynamic causal conv, post-sublayer,
+// added in place into x_io. grid (8, 9, 1), 256 threads.
+// Port of ink_metal_dflash2.metal:df2_conv_post_add.
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) buffer XI { float x_io[]; };            // [8, 2304] in-place
+layout(set=0, binding=1) readonly buffer ZI { float z_in[]; };   // [8, 2304]
+layout(set=0, binding=2) readonly buffer DN { float dyn[]; };    // [8, 576]
+layout(set=0, binding=3) readonly buffer BS { float base[]; };   // [4, 2304]
+
+void main() {
+    const int r = int(gl_WorkGroupID.x);
+    const int c = int(gl_WorkGroupID.y) * 256 + int(gl_LocalInvocationIndex);
+    if (c >= DF2_H) return;
+    const int t = r & 7;
+    const int g = c >> 4;
+    const float w2 = base[2u * uint(DF2_H) + uint(c)] + dyn[uint(r) * uint(DF2_DYN) + 288u + uint(g)];
+    float v = w2 * z_in[uint(r) * uint(DF2_H) + uint(c)];
+    if (t > 0) {
+        const float w3 = base[3u * uint(DF2_H) + uint(c)] + dyn[uint(r) * uint(DF2_DYN) + 432u + uint(g)];
+        v = fma(w3, z_in[uint(r - 1) * uint(DF2_H) + uint(c)], v);
+    }
+    x_io[uint(r) * uint(DF2_H) + uint(c)] += v;
+}

@@ -1,0 +1,21 @@
+// df2_pack_taps4.comp - pack 4 target taps (b_taps4[0..2, m, D] + b_h_norm[m, D])
+// for R rows -> out [R, 9216] f32. grid (R, 1, 1), 256 threads.
+// Port of ink_metal_dflash2.metal:df2_pack_taps4.
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer Taps { float taps3[]; };  // [3, M_stride]
+layout(set=0, binding=1) readonly buffer HN { float h_norm[]; };   // [M, 2304]
+layout(set=0, binding=2) writeonly buffer Out { float out9216[]; };// [R, 9216]
+layout(push_constant) uniform PC { int M_stride; int row0; } pc;
+
+void main() {
+    const uint r = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    const int m = pc.row0 + int(r);
+    const uint dst0 = r * 9216u;
+    for (uint d = tid; d < uint(DF2_H); d += 256u) {
+        out9216[dst0 + d]                  = taps3[uint(m) * uint(DF2_H) + d];
+        out9216[dst0 + uint(DF2_H) + d]    = taps3[uint(pc.M_stride) + uint(m) * uint(DF2_H) + d];
+        out9216[dst0 + 2u * uint(DF2_H) + d] = taps3[2u * uint(pc.M_stride) + uint(m) * uint(DF2_H) + d];
+        out9216[dst0 + 3u * uint(DF2_H) + d] = h_norm[uint(m) * uint(DF2_H) + d];
+    }
+}
