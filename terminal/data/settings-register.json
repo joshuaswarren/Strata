@@ -81627,7 +81627,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/vulkan/ink_vk_backend.cpp",
-     "line": 184,
+     "line": 188,
      "backend": "vulkan",
      "fn": "getenv"
     }
@@ -81748,6 +81748,39 @@
    "status": "research",
    "owner": "engine/vulkan",
    "note": "[auto] Borealis prefill submission chunk cap (default 128, watchdog fix); 0 = uncapped debug",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_VK_S4SK",
+   "backends": [
+    "vulkan"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/vulkan/ink_vk_backend.cpp",
+     "line": 189,
+     "backend": "vulkan",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-12",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-12",
+   "status": "research",
+   "owner": "w8Y",
+   "note": "opt-in: per-layer codec-specialized MoE m1 kernels on drivers without a measured result (default-on RADV/ANV; NVIDIA regresses -65% so it stays off there)",
    "retire_after": "",
    "retired_in": ""
   },

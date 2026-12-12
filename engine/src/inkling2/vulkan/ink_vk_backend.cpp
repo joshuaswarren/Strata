@@ -180,9 +180,19 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
     // STRATA_VK_NO_S4SK=1 keeps the generic pipelines on the same binary for A/B; builds
     // without runtime shaderc leave the lib at -1 and dispatch falls back to the generic
     // kernel, which stays byte-identical.
-    if (mod &&
-        (!std::getenv("STRATA_VK_NO_S4SK") ||
-         std::getenv("STRATA_VK_NO_S4SK")[0] != 49)) {
+    // Default-on only where measured faster: RADV GFX1201 +8.6% decode (RX 9070),
+    // Intel ANV +1.2% (Arc B60, stacked on #55). NVIDIA regresses hard (-65% decode
+    // on RTX 5060 Ti, w7Z cross-test of bb41b091) so it stays generic there.
+    // STRATA_VK_S4SK=1 opts in on unmeasured drivers; STRATA_VK_NO_S4SK=1 keeps the
+    // generic pipelines on the same binary for A/B and wins over the opt-in.
+    const char* s4sk_off = std::getenv("STRATA_VK_NO_S4SK");
+    const char* s4sk_env = std::getenv("STRATA_VK_S4SK");
+    const bool s4sk_on = !(s4sk_off && s4sk_off[0] == 49) &&
+        (s4sk_env && s4sk_env[0] != 0
+            ? s4sk_env[0] == 49
+            : (cx->driver_id() == vk::Context::kDriverMesaRadv ||
+               cx->driver_id() == vk::Context::kDriverIntelMesa));
+    if (mod && s4sk_on) {
         const auto* eds = mod->experts.data();
         const int npl = mod->man.c.n_phys, nex = mod->man.c.n_experts;
         const uint32_t kNoSk = (1u << 15) | (1u << 16) | (1u << 20), kS4Sk = (1u << 16) | (1u << 20);
