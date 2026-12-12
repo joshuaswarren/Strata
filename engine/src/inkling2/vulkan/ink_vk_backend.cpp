@@ -292,7 +292,20 @@ public:
     int effective_max_ctx() const override { return runner_.max_ctx; }
 
     int effective_chunk() const override {
-        return runner_.m5.active ? std::min(runner_.m5.prefill_chunk, runner_.max_batch) : 0;   // 0 = the --chunk value (default 512), as before the M5 Max work
+        int c = runner_.m5.active ? std::min(runner_.m5.prefill_chunk, runner_.max_batch) : 0;   // 0 = the --chunk value (default 512), as before the M5 Max work
+        // Borealis (asahi Apple GPUs): one prefill submission above ~128 tokens can run past the
+        // driver's command timeout -> VK_ERROR_DEVICE_LOST (measured: 128-token chunks run clean,
+        // 256-token chunks wedge the device on Apple M5 Pro / SQ-10).  Cap the split at 128;
+        // STRATA_VK_PFCHUNK=N retunes it, =0 restores the old uncapped behaviour (debug).
+        static const int borealis_cap = [] {
+            const char* e = std::getenv("STRATA_VK_PFCHUNK");
+            return e ? std::atoi(e) : 128;
+        }();
+        if (runner_.is_borealis && borealis_cap > 0) {
+            const int uc = c > 0 ? c : bopts_.chunk;   // c==0 falls back to the caller's --chunk, same value
+            c = uc > 0 ? std::min(uc, borealis_cap) : borealis_cap;
+        }
+        return c;
     }
 
     bool supports_candidates() const noexcept override {
