@@ -1,0 +1,23 @@
+// df2_qk_norm_rope.comp - per-head RMSNorm + NeoX half-split RoPE for
+// block-8 Q [8, 32, 128] or K [8, 8, 128] (stride_floats selects the row).
+// grid (8, n_heads, 1), 64 threads (each thread owns pair (d, d+64)).
+// Port of ink_metal_dflash2.metal:df2_qk_norm_rope.
+layout(local_size_x = 64) in;
+layout(set=0, binding=0) buffer XB { float x_io[]; };
+layout(set=0, binding=1) readonly buffer NW { float nw[]; };
+layout(push_constant) uniform PC { int n_heads; int stride_floats; int pos0; float theta; } pc;
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const int t = int(gl_WorkGroupID.x), h = int(gl_WorkGroupID.y);
+    const uint hb = uint(t) * uint(pc.stride_floats) + uint(h) * 128u;
+    const float k0 = x_io[hb + tid];
+    const float k1 = x_io[hb + tid + 64u];
+    const float inv = inversesqrt(ops_tg_sum(k0 * k0 + k1 * k1, tid, 64u) * (1.0 / 128.0) + DF2_EPS);
+    const float x0 = k0 * inv * nw[tid];
+    const float x1 = k1 * inv * nw[tid + 64u];
+    const float ang = float(pc.pos0 + t) * pow(pc.theta, -float(2u * tid) * (1.0 / 128.0));
+    const float cs = cos(ang), sn = sin(ang);
+    x_io[hb + tid]       = x0 * cs - x1 * sn;
+    x_io[hb + tid + 64u] = x1 * cs + x0 * sn;
+}

@@ -1,0 +1,44 @@
+// df2_bf16_mv_m.comp - 2D-parallel 8-row-per-TG BF16 GEMM/GEMV:
+// Y[M,N] = X[M,K] * W[N,K]^T (fc, wkv, conv_a, conv_f, sel_h).
+// grid (ceil(N/16), ceil(M/8), 1), 256 threads (8 SGs, 2 rows each).
+// Port of ink_metal_dflash2.metal:df2_bf16_mv_m.
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer WB { uint16_t w[]; };
+layout(set=0, binding=1) readonly buffer XB { float x[]; };
+layout(set=0, binding=2) writeonly buffer YB { float y[]; };
+layout(push_constant) uniform PC { int N; int K; int M; } pc;
+
+#define LD4F(b, off) vec4(b[off], b[(off)+1u], b[(off)+2u], b[(off)+3u])
+#define LD4B(b, off) df2_bf16x4(u16vec4(b[off], b[(off)+1u], b[(off)+2u], b[(off)+3u]))
+
+void main() {
+    const uint sg = (gl_LocalInvocationIndex >> 5u), lane = (gl_LocalInvocationIndex & 31u);
+    const int row0 = int(gl_WorkGroupID.x) * 16 + int(sg) * 2;
+    const int m0 = int(gl_WorkGroupID.y) * 8;
+    if (row0 >= pc.N || m0 >= pc.M) return;
+    const int mm = min(8, pc.M - m0);
+    const bool h1 = (row0 + 1) < pc.N;
+    const uint w0b = uint(row0) * uint(pc.K);
+    const uint w1b = uint(row0 + (h1 ? 1 : 0)) * uint(pc.K);
+    const int K4 = pc.K >> 2;
+    float a0[8];
+    float a1[8];
+    for (int i = 0; i < 8; ++i) { a0[i] = 0.0; a1[i] = 0.0; }
+    for (int k = int(lane); k < K4; k += 32) {
+        const vec4 w0 = LD4B(w, w0b + uint(k) * 4u);
+        const vec4 w1 = h1 ? LD4B(w, w1b + uint(k) * 4u) : vec4(0.0);
+        for (int i = 0; i < mm; ++i) {
+            const vec4 xv = LD4F(x, uint(m0 + i) * uint(pc.K) + uint(k) * 4u);
+            a0[i] += dot(w0, xv);
+            if (h1) a1[i] += dot(w1, xv);
+        }
+    }
+    for (int i = 0; i < mm; ++i) {
+        const float v0 = sg32_sum(a0[i]);
+        if (lane == 0u) y[uint(m0 + i) * uint(pc.N) + uint(row0)] = v0;
+        if (h1) {
+            const float v1 = sg32_sum(a1[i]);
+            if (lane == 0u) y[uint(m0 + i) * uint(pc.N) + uint(row0) + 1u] = v1;
+        }
+    }
+}

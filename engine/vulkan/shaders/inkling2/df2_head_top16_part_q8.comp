@@ -1,0 +1,110 @@
+// df2_head_top16_part_q8.comp - stage 1 of the single-DRAM-pass Q8 unembed
+// screen: each TG scores 64 vocab rows against draft rows 1..7, then SGs 0..6
+// extract the exact per-part Top-16 + softcapped tail per draft row.
+// grid (nparts, 1, 1), 256 threads (8 SGs x 8 rows).
+// Port of ink_metal_dflash2.metal:df2_head_top16_part_q8.
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer WQ { int8_t w_q[]; };
+layout(set=0, binding=1) readonly buffer WS { float w_sc[]; };
+layout(set=0, binding=2) readonly buffer XH { float x_hd[]; };   // [8, 2304]
+layout(set=0, binding=3) writeonly buffer CI { int part_ci[]; }; // [7, nparts, 16]
+layout(set=0, binding=4) writeonly buffer CV { float part_cv[]; };
+layout(set=0, binding=5) writeonly buffer PT { float part_tail[]; }; // [7, nparts, 2]
+layout(push_constant) uniform PC { int V; int nparts; } pc;
+
+#define DF2_NINF uintBitsToFloat(0xFF800000u)
+#define LD4I8(b, off) vec4(float(b[off]), float(b[(off)+1u]), float(b[(off)+2u]), float(b[(off)+3u]))
+#define LD4F(b, off) vec4(b[off], b[(off)+1u], b[(off)+2u], b[(off)+3u])
+
+shared float sLog[7 * 64];
+
+void main() {
+    const uint sg = (gl_LocalInvocationIndex >> 5u), lane = (gl_LocalInvocationIndex & 31u);
+    const int v_base = int(gl_WorkGroupID.x) * 64;
+    const int r0 = v_base + int(sg) * 8;
+    const int K4 = DF2_H >> 2;
+
+    for (int sub = 0; sub < 8; sub += 2) {
+        const int vr0 = r0 + sub;
+        const int vr1 = vr0 + 1;
+        const bool ok0 = (vr0 < pc.V), ok1 = (vr1 < pc.V);
+        if (ok0) {
+            const uint w0b = uint(vr0) * uint(DF2_H);
+            const uint w1b = ok1 ? (uint(vr1) * uint(DF2_H)) : w0b;
+            float a0[7];
+            float a1[7];
+            for (int i = 0; i < 7; ++i) { a0[i] = 0.0; a1[i] = 0.0; }
+            for (int k = int(lane); k < K4; k += 32) {
+                const vec4 w0 = LD4I8(w_q, w0b + uint(k) * 4u);
+                const vec4 w1 = ok1 ? LD4I8(w_q, w1b + uint(k) * 4u) : vec4(0.0);
+                for (int d = 0; d < 7; ++d) {
+                    const vec4 xv = LD4F(x_hd, uint(d + 1) * uint(DF2_H) + uint(k) * 4u);
+                    a0[d] += dot(w0, xv);
+                    if (ok1) a1[d] += dot(w1, xv);
+                }
+            }
+            const float sc0 = w_sc[vr0];
+            const float sc1 = ok1 ? w_sc[vr1] : 0.0;
+            for (int d = 0; d < 7; ++d) {
+                const float l0 = sg32_sum(a0[d]) * sc0;
+                const float l1 = ok1 ? (sg32_sum(a1[d]) * sc1) : DF2_NINF;
+                if (lane == 0u) {
+                    sLog[d * 64 + int(sg) * 8 + sub]     = l0;
+                    sLog[d * 64 + int(sg) * 8 + sub + 1] = l1;
+                }
+            }
+        } else {
+            if (lane == 0u) {
+                for (int d = 0; d < 7; ++d) {
+                    sLog[d * 64 + int(sg) * 8 + sub]     = DF2_NINF;
+                    sLog[d * 64 + int(sg) * 8 + sub + 1] = DF2_NINF;
+                }
+            }
+        }
+    }
+    barrier();
+
+    // 7 SGs (sg = 0..6) each extract exact Top-16 + softcapped tail over the 64 rows
+    if (sg < 7u) {
+        const int d = int(sg);
+        const int i0 = v_base + int(lane);
+        const int i1 = v_base + int(lane) + 32;
+        float v0 = (i0 < pc.V) ? sLog[d * 64 + int(lane)]      : DF2_NINF;
+        float v1 = (i1 < pc.V) ? sLog[d * 64 + int(lane) + 32] : DF2_NINF;
+        int id0 = (i0 < pc.V) ? i0 : 0x7fffffff;
+        int id1 = (i1 < pc.V) ? i1 : 0x7fffffff;
+
+        const uint cbase = (uint(d) * uint(pc.nparts) + gl_WorkGroupID.x) * 16u;
+        for (int k = 0; k < DF2_TOPK; ++k) {
+            const bool b01 = df2_better(v0, id0, v1, id1);
+            float bv = b01 ? v0 : v1;
+            int   bi = b01 ? id0 : id1;
+            for (uint o = 16u; o > 0u; o >>= 1u) {
+                const float ov = simd_shuffle_xor(bv, o);
+                const int   oi = simd_shuffle_xor(bi, o);
+                if (df2_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+            }
+            if (lane == 0u) {
+                part_ci[cbase + uint(k)] = bi;
+                part_cv[cbase + uint(k)] = bv;
+            }
+            if (id0 == bi) { v0 = DF2_NINF; id0 = 0x7fffffff; }
+            if (id1 == bi) { v1 = DF2_NINF; id1 = 0x7fffffff; }
+        }
+        // Remaining 48 rows -> exact softcapped tail (m_t, l_t)
+        const float c0 = (id0 < pc.V) ? df2_softcap(v0, DF2_CAP) : DF2_NINF;
+        const float c1 = (id1 < pc.V) ? df2_softcap(v1, DF2_CAP) : DF2_NINF;
+        const float m_t = sg32_maxf(max(c0, c1));
+        float l_t = 0.0;
+        if (!isinf(m_t)) {
+            const float e0 = (id0 < pc.V) ? exp(c0 - m_t) : 0.0;
+            const float e1 = (id1 < pc.V) ? exp(c1 - m_t) : 0.0;
+            l_t = sg32_sum(e0 + e1);
+        }
+        if (lane == 0u) {
+            const uint tbase = (uint(d) * uint(pc.nparts) + gl_WorkGroupID.x) * 2u;
+            part_tail[tbase + 0u] = m_t;
+            part_tail[tbase + 1u] = l_t;
+        }
+    }
+}

@@ -1,0 +1,116 @@
+// df2_block_attn_splitk.comp - non-causal Block-8 SWA-2048 32:8 GQA attention
+// (4 Q heads per KV head, S_PARTS = 8 split-K). Ring keys are f16, block keys f32.
+// Attends to cell in [max(lo, pos0+t-2047), pos0+7] where cell < ctx_hi || cell >= pos0.
+// grid (8, 8, 8) = (block_row, kv_head, split_k), 128 threads (4 SGs).
+// Port of ink_metal_dflash2.metal:df2_block_attn_splitk.
+layout(local_size_x = 128) in;
+layout(set=0, binding=0) readonly buffer QB { float q_buf[]; };
+layout(set=0, binding=1) readonly buffer KB { float kv_blk[]; };
+layout(set=0, binding=2) readonly buffer RK { float16_t ring_k[]; };
+layout(set=0, binding=3) readonly buffer RV { float16_t ring_v[]; };
+layout(set=0, binding=4) writeonly buffer PO { float part_o[]; };
+layout(set=0, binding=5) writeonly buffer PM { float part_ml[]; };
+layout(push_constant) uniform PC {
+    int slot; int pos0; int ctx_lo; int ctx_hi; float scale; int pad;
+} pc;
+
+#define S_PARTS 8
+#define LD4F(b, off) vec4(b[off], b[(off)+1u], b[(off)+2u], b[(off)+3u])
+#define LD4H(b, off) vec4(float(b[off]), float(b[(off)+1u]), float(b[(off)+2u]), float(b[(off)+3u]))
+
+shared float sh_m[4 * 4];
+shared float sh_l[4 * 4];
+shared float sh_o[4 * 4 * 128];
+
+void main() {
+    const uint sg = (gl_LocalInvocationIndex >> 5u), lane = (gl_LocalInvocationIndex & 31u);
+    const int t = int(gl_WorkGroupID.x), kh = int(gl_WorkGroupID.y), sp = int(gl_WorkGroupID.z);
+    const int h0 = kh * 4;
+    const vec4 q0 = LD4F(q_buf, (uint(t) * 32u + uint(h0) + 0u) * 128u + lane * 4u) * pc.scale;
+    const vec4 q1 = LD4F(q_buf, (uint(t) * 32u + uint(h0) + 1u) * 128u + lane * 4u) * pc.scale;
+    const vec4 q2 = LD4F(q_buf, (uint(t) * 32u + uint(h0) + 2u) * 128u + lane * 4u) * pc.scale;
+    const vec4 q3 = LD4F(q_buf, (uint(t) * 32u + uint(h0) + 3u) * 128u + lane * 4u) * pc.scale;
+
+    const int k_lo = max(pc.ctx_lo, pc.pos0 + t - (DF2_WIN - 1));
+    const int k_hi = min(pc.ctx_hi, pc.pos0);
+    const int k_tot = max(0, k_hi - k_lo);
+    const int chunk = (k_tot + S_PARTS - 1) / S_PARTS;
+    const int p_start = k_lo + sp * chunk;
+    const int p_end = min(k_hi, p_start + chunk);
+
+    float m0 = -1e30, m1 = -1e30, m2 = -1e30, m3 = -1e30;
+    float l0 = 0.0,   l1 = 0.0,   l2 = 0.0,   l3 = 0.0;
+    vec4 o0 = vec4(0.0), o1 = vec4(0.0), o2 = vec4(0.0), o3 = vec4(0.0);
+
+    const uint slot_base = uint(pc.slot) * uint(DF2_RING);
+    for (int k = p_start + int(sg); k < p_end; k += 4) {
+        const int cell = k % DF2_RING;
+        const uint off = (slot_base + uint(cell)) * uint(DF2_KV) + uint(kh) * 128u + lane * 4u;
+        const vec4 kv = LD4H(ring_k, off);
+        const vec4 vv = LD4H(ring_v, off);
+        { const float sc = sg32_sum(dot(q0, kv)); const float mn = max(m0, sc); const float c = exp(m0 - mn); const float p = exp(sc - mn); l0 = l0 * c + p; m0 = mn; o0 = o0 * c + p * vv; }
+        { const float sc = sg32_sum(dot(q1, kv)); const float mn = max(m1, sc); const float c = exp(m1 - mn); const float p = exp(sc - mn); l1 = l1 * c + p; m1 = mn; o1 = o1 * c + p * vv; }
+        { const float sc = sg32_sum(dot(q2, kv)); const float mn = max(m2, sc); const float c = exp(m2 - mn); const float p = exp(sc - mn); l2 = l2 * c + p; m2 = mn; o2 = o2 * c + p * vv; }
+        { const float sc = sg32_sum(dot(q3, kv)); const float mn = max(m3, sc); const float c = exp(m3 - mn); const float p = exp(sc - mn); l3 = l3 * c + p; m3 = mn; o3 = o3 * c + p * vv; }
+    }
+
+    // Split 0 also scores the 8 non-causal block keys [0..7]
+    if (sp == 0) {
+        for (int bj = int(sg); bj < 8; bj += 4) {
+            const uint off = uint(bj) * 2048u + uint(kh) * 128u + lane * 4u;
+            const vec4 kv = LD4F(kv_blk, off);
+            const vec4 vv = LD4F(kv_blk, off + 1024u);
+            { const float sc = sg32_sum(dot(q0, kv)); const float mn = max(m0, sc); const float c = exp(m0 - mn); const float p = exp(sc - mn); l0 = l0 * c + p; m0 = mn; o0 = o0 * c + p * vv; }
+            { const float sc = sg32_sum(dot(q1, kv)); const float mn = max(m1, sc); const float c = exp(m1 - mn); const float p = exp(sc - mn); l1 = l1 * c + p; m1 = mn; o1 = o1 * c + p * vv; }
+            { const float sc = sg32_sum(dot(q2, kv)); const float mn = max(m2, sc); const float c = exp(m2 - mn); const float p = exp(sc - mn); l2 = l2 * c + p; m2 = mn; o2 = o2 * c + p * vv; }
+            { const float sc = sg32_sum(dot(q3, kv)); const float mn = max(m3, sc); const float c = exp(m3 - mn); const float p = exp(sc - mn); l3 = l3 * c + p; m3 = mn; o3 = o3 * c + p * vv; }
+        }
+    }
+
+    if (lane == 0u) {
+        sh_m[0 * 4 + sg] = m0; sh_l[0 * 4 + sg] = l0;
+        sh_m[1 * 4 + sg] = m1; sh_l[1 * 4 + sg] = l1;
+        sh_m[2 * 4 + sg] = m2; sh_l[2 * 4 + sg] = l2;
+        sh_m[3 * 4 + sg] = m3; sh_l[3 * 4 + sg] = l3;
+    }
+    sh_o[(0 * 4 + sg) * 128 + lane * 4u + 0u] = o0.x;
+    sh_o[(0 * 4 + sg) * 128 + lane * 4u + 1u] = o0.y;
+    sh_o[(0 * 4 + sg) * 128 + lane * 4u + 2u] = o0.z;
+    sh_o[(0 * 4 + sg) * 128 + lane * 4u + 3u] = o0.w;
+    sh_o[(1 * 4 + sg) * 128 + lane * 4u + 0u] = o1.x;
+    sh_o[(1 * 4 + sg) * 128 + lane * 4u + 1u] = o1.y;
+    sh_o[(1 * 4 + sg) * 128 + lane * 4u + 2u] = o1.z;
+    sh_o[(1 * 4 + sg) * 128 + lane * 4u + 3u] = o1.w;
+    sh_o[(2 * 4 + sg) * 128 + lane * 4u + 0u] = o2.x;
+    sh_o[(2 * 4 + sg) * 128 + lane * 4u + 1u] = o2.y;
+    sh_o[(2 * 4 + sg) * 128 + lane * 4u + 2u] = o2.z;
+    sh_o[(2 * 4 + sg) * 128 + lane * 4u + 3u] = o2.w;
+    sh_o[(3 * 4 + sg) * 128 + lane * 4u + 0u] = o3.x;
+    sh_o[(3 * 4 + sg) * 128 + lane * 4u + 1u] = o3.y;
+    sh_o[(3 * 4 + sg) * 128 + lane * 4u + 2u] = o3.z;
+    sh_o[(3 * 4 + sg) * 128 + lane * 4u + 3u] = o3.w;
+    barrier();
+
+    // All 4 SGs reduce their respective Q head in parallel
+    const int qi = int(sg);
+    const int h = h0 + qi;
+    const float gm = max(max(sh_m[qi * 4 + 0], sh_m[qi * 4 + 1]), max(sh_m[qi * 4 + 2], sh_m[qi * 4 + 3]));
+    float gl = 0.0;
+    vec4 go = vec4(0.0);
+    if (gm > -1e29) {
+        for (int s = 0; s < 4; ++s) {
+            const float w = (sh_m[qi * 4 + s] > -1e29) ? exp(sh_m[qi * 4 + s] - gm) : 0.0;
+            gl += sh_l[qi * 4 + s] * w;
+            go += LD4F(sh_o, (qi * 4 + s) * 128 + lane * 4u) * w;
+        }
+    }
+    const uint pidx = (uint(t) * 32u + uint(h)) * uint(S_PARTS) + uint(sp);
+    part_o[pidx * 128u + lane * 4u + 0u] = go.x;
+    part_o[pidx * 128u + lane * 4u + 1u] = go.y;
+    part_o[pidx * 128u + lane * 4u + 2u] = go.z;
+    part_o[pidx * 128u + lane * 4u + 3u] = go.w;
+    if (lane == 0u) {
+        part_ml[pidx * 2u + 0u] = gm;
+        part_ml[pidx * 2u + 1u] = gl;
+    }
+}

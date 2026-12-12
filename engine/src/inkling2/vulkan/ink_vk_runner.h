@@ -1167,8 +1167,10 @@ struct InkVulkanRunner {
                 // Where DFlash 2 may load (0.2.23): the 16 KiB-aligned SQ-20 pack on an Apple M5 Max, and not in the exact mode (exact + drafter changed greedy tokens on 8K / 16K documents).
                 // On the older SQ-20 pack it accepted no draft at all (measured), on other Macs it is not measured. One line, no drafter, whatever --draft says.
                 const char* why = nullptr;
-                if (!mod->page16k) why = "is validated only on the 16 KiB-aligned SQ-20 pack (this file uses the older layout)";
-                else if (!df2_hw_ok) why = "is validated only on an Apple M5 Max with 64 GiB or more";
+                // STRATA_VK_DF2_ANYHW=1: run the drafter on unvalidated hardware/packs (16 GB discrete GPUs, SQ-10).
+                const bool df2_any = []{ const char* e = std::getenv("STRATA_VK_DF2_ANYHW"); return e && e[0] == '1'; }();
+                if (!mod->page16k && !df2_any) why = "is validated only on the 16 KiB-aligned SQ-20 pack (this file uses the older layout)";
+                else if (!df2_hw_ok && !df2_any) why = "is validated only on an Apple M5 Max with 64 GiB or more";
                 else if (m5.active && m5.exact) why = "is not loaded in the exact mode (it can change greedy tokens on long documents)";
                 if (why) {
                     fprintf(stderr, "[ink_vk] DFlash 2 %s; decoding without a drafter.\n", why);

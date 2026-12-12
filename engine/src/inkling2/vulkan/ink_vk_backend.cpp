@@ -327,7 +327,9 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
         "df2_bf16_to_q8row", "df2_copy_q8row_unembed", "df2_sk6_to_q8row",
         "df2_pack_taps4", "df2_ctx_kv_store", "df2_init_block_bf16",
         "df2_init_block_q8row", "df2_rms_norm", "df2_conv_pre",
-        "df2_conv_post_add", "df2_swiglu",
+        "df2_conv_post_add", "df2_swiglu", "df2_q8_mv8", "df2_bf16_mv_m",
+        "df2_qk_norm_rope", "df2_block_attn_splitk", "df2_block_attn_reduce",
+        "df2_head_top16_part_q8", "df2_head_top16_reduce", "df2_select_chain",
     };
     std::string df2_src;
     if (read_all(sh + "/ink_dflash2_common.glsl", df2_src)) {

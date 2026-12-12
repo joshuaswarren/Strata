@@ -81455,6 +81455,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_VK_DF2_ANYHW",
+   "backends": [
+    "vulkan"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/vulkan/ink_vk_runner.h",
+     "line": 1171,
+     "backend": "vulkan",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-12",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-12",
+   "status": "opt-in",
+   "owner": "w9D",
+   "note": "opt-in: run the Vulkan DFlash 2 drafter on unvalidated hardware/packs (discrete GPUs, SQ-10); default validated set stays SQ-20 + Apple M5 Max",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_VK_E2M1_BITS",
    "backends": [
     "cuda-hip"

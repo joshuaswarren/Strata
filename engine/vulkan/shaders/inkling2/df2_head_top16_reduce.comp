@@ -1,0 +1,113 @@
+// df2_head_top16_reduce.comp - stage 2: exact global Top-16 + softcapped tail
+// reduce across nparts. Writes cand [7,32] (0..15 ids, 16..31 raw logit bits)
+// and tail [7,2]. grid (7, 1, 1), 256 threads (8 SGs).
+// Port of ink_metal_dflash2.metal:df2_head_top16_reduce.
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer CI { int part_ci[]; };
+layout(set=0, binding=1) readonly buffer CV { float part_cv[]; };
+layout(set=0, binding=2) readonly buffer PT { float part_tail[]; };
+layout(set=0, binding=3) writeonly buffer OC { int out_cand[]; };
+layout(set=0, binding=4) writeonly buffer OT { float out_tail[]; };
+layout(push_constant) uniform PC { int nparts; } pc;
+
+#define DF2_NINF uintBitsToFloat(0xFF800000u)
+
+shared int   sh_ci[8 * 16];
+shared float sh_cv[8 * 16];
+shared float sh_mt[8];
+shared float sh_lt[8];
+
+void df2_mt(inout float m_t, inout float l_t, float mo, float lo) {
+    if (isinf(mo) || isnan(mo) || lo <= 0.0) return;
+    if (isinf(m_t) || isnan(m_t)) { m_t = mo; l_t = lo; }
+    else if (mo > m_t) { l_t = l_t * exp(m_t - mo) + lo; m_t = mo; }
+    else               { l_t += lo * exp(mo - m_t); }
+}
+
+void main() {
+    const uint sg = (gl_LocalInvocationIndex >> 5u), lane = (gl_LocalInvocationIndex & 31u);
+    const int d = int(gl_WorkGroupID.x);
+    const uint p_base = uint(d) * uint(pc.nparts);
+
+    float my_v = DF2_NINF;
+    int my_i = 0x7fffffff;
+    float m_t = DF2_NINF, l_t = 0.0;
+
+    for (int p = int(sg); p < pc.nparts; p += 8) {
+        if (lane == 0u)
+            df2_mt(m_t, l_t, part_tail[(p_base + uint(p)) * 2u + 0u], part_tail[(p_base + uint(p)) * 2u + 1u]);
+        float v  = (lane < 16u) ? my_v : part_cv[(p_base + uint(p)) * 16u + (lane - 16u)];
+        int   id = (lane < 16u) ? my_i : part_ci[(p_base + uint(p)) * 16u + (lane - 16u)];
+
+        float next_v = DF2_NINF;
+        int   next_i = 0x7fffffff;
+        for (int k = 0; k < 16; ++k) {
+            float bv = v; int bi = id;
+            for (uint o = 16u; o > 0u; o >>= 1u) {
+                const float ov = simd_shuffle_xor(bv, o);
+                const int   oi = simd_shuffle_xor(bi, o);
+                if (df2_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+            }
+            if (int(lane) == k) { next_v = bv; next_i = bi; }
+            if (id == bi) { v = DF2_NINF; id = 0x7fffffff; }
+        }
+        const float ev_c = (id < 0x7fffffff && !isinf(v) && !isnan(v)) ? df2_softcap(v, DF2_CAP) : DF2_NINF;
+        const float ev_m = sg32_maxf(ev_c);
+        float ev_l = 0.0;
+        if (!isinf(ev_m)) ev_l = sg32_sum((id < 0x7fffffff && !isinf(v) && !isnan(v)) ? exp(ev_c - ev_m) : 0.0);
+        if (lane == 0u) df2_mt(m_t, l_t, ev_m, ev_l);
+
+        my_v = next_v;
+        my_i = next_i;
+    }
+
+    if (lane < 16u) {
+        sh_ci[sg * 16u + lane] = my_i;
+        sh_cv[sg * 16u + lane] = my_v;
+    }
+    if (lane == 0u) {
+        sh_mt[sg] = m_t;
+        sh_lt[sg] = l_t;
+    }
+    barrier();
+
+    if (sg == 0u) {
+        m_t = sh_mt[0]; l_t = sh_lt[0];
+        if (lane == 0u) {
+            for (int s = 1; s < 8; ++s) df2_mt(m_t, l_t, sh_mt[s], sh_lt[s]);
+        }
+        my_v = (lane < 16u) ? sh_cv[lane] : DF2_NINF;
+        my_i = (lane < 16u) ? sh_ci[lane] : 0x7fffffff;
+        for (int s = 1; s < 8; ++s) {
+            float v  = (lane < 16u) ? my_v : sh_cv[uint(s) * 16u + lane - 16u];
+            int   id = (lane < 16u) ? my_i : sh_ci[uint(s) * 16u + lane - 16u];
+            float next_v = DF2_NINF;
+            int   next_i = 0x7fffffff;
+            for (int k = 0; k < 16; ++k) {
+                float bv = v; int bi = id;
+                for (uint o = 16u; o > 0u; o >>= 1u) {
+                    const float ov = simd_shuffle_xor(bv, o);
+                    const int   oi = simd_shuffle_xor(bi, o);
+                    if (df2_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+                }
+                if (int(lane) == k) { next_v = bv; next_i = bi; }
+                if (id == bi) { v = DF2_NINF; id = 0x7fffffff; }
+            }
+            const float ev_c = (id < 0x7fffffff && !isinf(v) && !isnan(v)) ? df2_softcap(v, DF2_CAP) : DF2_NINF;
+            const float ev_m = sg32_maxf(ev_c);
+            float ev_l = 0.0;
+            if (!isinf(ev_m)) ev_l = sg32_sum((id < 0x7fffffff && !isinf(v) && !isnan(v)) ? exp(ev_c - ev_m) : 0.0);
+            if (lane == 0u) df2_mt(m_t, l_t, ev_m, ev_l);
+            my_v = next_v;
+            my_i = next_i;
+        }
+        if (lane < 16u) {
+            out_cand[uint(d) * 32u + lane]        = my_i;
+            out_cand[uint(d) * 32u + 16u + lane]  = floatBitsToInt(my_v);
+        }
+        if (lane == 0u) {
+            out_tail[uint(d) * 2u + 0u] = m_t;
+            out_tail[uint(d) * 2u + 1u] = l_t;
+        }
+    }
+}

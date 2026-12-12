@@ -1,0 +1,30 @@
+// df2_block_attn_reduce.comp - merge S_PARTS=8 splits -> attn_out [8, 32, 128].
+// grid (8, 32, 1), 128 threads (one dim each).
+// Port of ink_metal_dflash2.metal:df2_block_attn_reduce.
+layout(local_size_x = 128) in;
+layout(set=0, binding=0) readonly buffer PO { float part_o[]; };
+layout(set=0, binding=1) readonly buffer PM { float part_ml[]; };
+layout(set=0, binding=2) writeonly buffer AO { float attn_out[]; };
+
+#define S_PARTS 8
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const int t = int(gl_WorkGroupID.x), h = int(gl_WorkGroupID.y);
+    const uint base = (uint(t) * 32u + uint(h)) * uint(S_PARTS);
+    float gm = -1e30;
+    for (int sp = 0; sp < S_PARTS; ++sp) gm = max(gm, part_ml[(base + uint(sp)) * 2u + 0u]);
+    float gl = 0.0, acc = 0.0;
+    if (gm > -1e29) {
+        for (int sp = 0; sp < S_PARTS; ++sp) {
+            const float pm = part_ml[(base + uint(sp)) * 2u + 0u];
+            const float pl = part_ml[(base + uint(sp)) * 2u + 1u];
+            if (pl > 0.0 && pm > -1e29) {
+                const float w = exp(pm - gm);
+                gl += pl * w;
+                acc = fma(part_o[(base + uint(sp)) * 128u + tid], w, acc);
+            }
+        }
+    }
+    attn_out[(uint(t) * 32u + uint(h)) * 128u + tid] = (gl > 0.0) ? (acc / gl) : 0.0;
+}

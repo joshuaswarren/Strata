@@ -1,0 +1,44 @@
+// df2_q8_mv8.comp - 8-row-per-TG Q8_ROW GEMV: Y[8,N] = X[8,K] * W[N,K]^T * sc[N].
+// grid (ceil(N/16), 1, 1), 256 threads (8 SGs, 2 rows each).
+// Port of ink_metal_dflash2.metal:df2_q8_mv8.
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer WQ { int8_t wq[]; };
+layout(set=0, binding=1) readonly buffer WS { float w_sc[]; };
+layout(set=0, binding=2) readonly buffer XB { float x[]; };
+layout(set=0, binding=3) writeonly buffer YB { float y[]; };
+layout(push_constant) uniform PC { int N; int K; } pc;
+
+#define LD4I8(b, off) vec4(float(b[off]), float(b[(off)+1u]), float(b[(off)+2u]), float(b[(off)+3u]))
+#define LD4F(b, off) vec4(b[off], b[(off)+1u], b[(off)+2u], b[(off)+3u])
+
+void main() {
+    const uint sg = (gl_LocalInvocationIndex >> 5u), lane = (gl_LocalInvocationIndex & 31u);
+    const int row0 = int(gl_WorkGroupID.x) * 16 + int(sg) * 2;
+    if (row0 >= pc.N) return;
+    const bool h1 = (row0 + 1) < pc.N;
+    const uint w0b = uint(row0) * uint(pc.K);
+    const uint w1b = uint(row0 + (h1 ? 1 : 0)) * uint(pc.K);
+    const int K4 = pc.K >> 2;
+    float a0[8];
+    float a1[8];
+    for (int i = 0; i < 8; ++i) { a0[i] = 0.0; a1[i] = 0.0; }
+    for (int k = int(lane); k < K4; k += 32) {
+        const vec4 w0 = LD4I8(wq, w0b + uint(k) * 4u);
+        const vec4 w1 = h1 ? LD4I8(wq, w1b + uint(k) * 4u) : vec4(0.0);
+        for (int i = 0; i < 8; ++i) {
+            const vec4 xv = LD4F(x, uint(i) * uint(pc.K) + uint(k) * 4u);
+            a0[i] += dot(w0, xv);
+            if (h1) a1[i] += dot(w1, xv);
+        }
+    }
+    const float sc0 = w_sc[row0];
+    const float sc1 = h1 ? w_sc[row0 + 1] : 0.0;
+    for (int i = 0; i < 8; ++i) {
+        const float v0 = sg32_sum(a0[i]) * sc0;
+        if (lane == 0u) y[uint(i) * uint(pc.N) + uint(row0)] = v0;
+        if (h1) {
+            const float v1 = sg32_sum(a1[i]) * sc1;
+            if (lane == 0u) y[uint(i) * uint(pc.N) + uint(row0) + 1u] = v1;
+        }
+    }
+}

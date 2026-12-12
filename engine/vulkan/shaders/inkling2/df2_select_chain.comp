@@ -1,0 +1,76 @@
+// df2_select_chain.comp - sequential 7-step rank-256 bilinear candidate
+// selector. grid (1, 1, 1), 512 threads (16 SGs: one per Top-16 candidate).
+// Port of ink_metal_dflash2.metal:df2_select_chain.
+layout(local_size_x = 512) in;
+layout(set=0, binding=0) readonly buffer CA { int cand[]; };      // [7, 32]
+layout(set=0, binding=1) readonly buffer TL { float tail[]; };    // [7, 2]
+layout(set=0, binding=2) readonly buffer GS { float gsel[]; };    // [8, 256]
+layout(set=0, binding=3) readonly buffer PR { uint16_t pred[]; }; // [V, 256] BF16
+layout(set=0, binding=4) readonly buffer SU { uint16_t succ[]; }; // [V, 256] BF16
+layout(set=0, binding=5) writeonly buffer IO { int ids_out[]; };  // [7]
+layout(set=0, binding=6) writeonly buffer CO { float conf_out[]; };// [7]
+layout(push_constant) uniform PC { int anchor_tok; int n_drafts; } pc;
+
+#define DF2_NINF uintBitsToFloat(0xFF800000u)
+#define LD4B(b, off) df2_bf16x4(u16vec4(b[off], b[(off)+1u], b[(off)+2u], b[(off)+3u]))
+
+shared float pg[DF2_RANK];
+shared float sc_sh[DF2_TOPK];
+shared int prev_s;
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = (tid >> 5u), lane = (tid & 31u);
+    if (tid == 0u) prev_s = pc.anchor_tok;
+    barrier();
+
+    for (int d = 0; d < pc.n_drafts; ++d) {
+        const int pv = prev_s;
+        if (tid < uint(DF2_RANK)) {
+            pg[tid] = df2_bf16f(uint(pred[uint(pv) * uint(DF2_RANK) + tid])) * gsel[uint(d + 1) * uint(DF2_RANK) + tid];
+        }
+        barrier();
+
+        const int c = cand[uint(d) * 32u + sg];
+        float dt = 0.0;
+        if (c >= 0 && c < 0x7fffffff) {
+            const uint k4 = lane * 2u;  // 32 lanes x 8 elems = 256
+            const uint sb = uint(c) * uint(DF2_RANK) + k4 * 4u;
+            const vec4 p0 = vec4(pg[k4 * 4u + 0u], pg[k4 * 4u + 1u], pg[k4 * 4u + 2u], pg[k4 * 4u + 3u]);
+            const vec4 p1 = vec4(pg[k4 * 4u + 4u], pg[k4 * 4u + 5u], pg[k4 * 4u + 6u], pg[k4 * 4u + 7u]);
+            dt = dot(p0, LD4B(succ, sb)) + dot(p1, LD4B(succ, sb + 4u));
+            dt = sg32_sum(dt);
+        }
+        if (lane == 0u) {
+            sc_sh[sg] = intBitsToFloat(cand[uint(d) * 32u + 16u + sg]) + dt;
+        }
+        barrier();
+
+        if (sg == 0u) {
+            const float my_sc = (lane < uint(DF2_TOPK)) ? sc_sh[lane] : DF2_NINF;
+            float bv = my_sc;
+            int   bi = (lane < uint(DF2_TOPK)) ? cand[uint(d) * 32u + lane] : 0x7fffffff;
+            for (uint o = 8u; o > 0u; o >>= 1u) {
+                const float ov = simd_shuffle_xor(bv, o);
+                const int   oi = simd_shuffle_xor(bi, o);
+                if (df2_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+            }
+            const float top = df2_softcap(bv, DF2_CAP);
+            float m_ref = top, tail_term = 0.0;
+            const float m_t = tail[uint(2 * d)];
+            const float l_t = tail[uint(2 * d) + 1u];
+            if (!isinf(m_t) && !isnan(m_t) && l_t > 0.0) {
+                m_ref = max(top, m_t);
+                tail_term = l_t * exp(m_t - m_ref);
+            }
+            const float my_cap = (lane < uint(DF2_TOPK)) ? df2_softcap(my_sc, DF2_CAP) : DF2_NINF;
+            const float z16 = sg32_sum((lane < uint(DF2_TOPK)) ? exp(my_cap - m_ref) : 0.0);
+            if (lane == 0u) {
+                ids_out[d]  = bi;
+                conf_out[d] = exp(top - m_ref) / (z16 + tail_term);
+                prev_s = bi;
+            }
+        }
+        barrier();
+    }
+}
