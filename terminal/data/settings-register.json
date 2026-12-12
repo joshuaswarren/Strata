@@ -81851,6 +81851,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_VK_SEC4U32",
+   "backends": [
+    "vulkan"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/vulkan/ink_vk_backend.cpp",
+     "line": 151,
+     "backend": "vulkan",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-12",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-12",
+   "status": "opt-in",
+   "owner": "w9D",
+   "note": "opt-in: u32 view of the MoE sec4 weight stream on unmeasured drivers (default-on ANV/RADV/NVIDIA; PR #71)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_VK_WMMA",
    "backends": [
     "cuda-hip"

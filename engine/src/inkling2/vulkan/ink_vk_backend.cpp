@@ -143,11 +143,16 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
     // loads + shifts. Safe only when every expert's body_off AND dn_off is 4-aligned (the loader
     // 64-aligns body_off by construction; dn_off is artifact metadata). Default-on only where the
     // path was measured faster (ANV +15.9% decode on Arc Pro B60; RADV +1.6% on RX 9070, fork
-    // PR #37); every other driver keeps the byte path. STRATA_VK_NO_SEC4U32=1 forces the byte
-    // path on the same binary for A/B.
+    // PR #37; NVIDIA proprietary +5.0% decode on RTX 5060 Ti, ink_moe_gu_situ -5.0% dispatch GPU
+    // time, decode-id fingerprint identical); every other driver keeps the byte path.
+    // STRATA_VK_NO_SEC4U32=1 forces the byte path on the same binary for A/B;
+    // STRATA_VK_SEC4U32=1 opts in on unmeasured drivers.
     const int sec4_did = cx->driver_id();
+    const char* sec4u32_env = std::getenv("STRATA_VK_SEC4U32");
     const bool sec4_measured = sec4_did == vk::Context::kDriverIntelMesa ||
-                               sec4_did == vk::Context::kDriverMesaRadv;
+                               sec4_did == vk::Context::kDriverMesaRadv ||
+                               sec4_did == vk::Context::kDriverNvidiaProprietary ||
+                               (sec4u32_env && sec4u32_env[0] == 49);
     bool sec4_u32 = mod && sec4_measured &&
                     (!std::getenv("STRATA_VK_NO_SEC4U32") ||
                      std::getenv("STRATA_VK_NO_SEC4U32")[0] != '1');

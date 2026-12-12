@@ -505,6 +505,8 @@ static_assert(Context::kDriverIntelMesa == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA,
               "vk_rt.h kDriverIntelMesa drifted from the SDK enum");
 static_assert(Context::kDriverMesaRadv == VK_DRIVER_ID_MESA_RADV,
               "vk_rt.h kDriverMesaRadv drifted from the SDK enum");
+static_assert(Context::kDriverNvidiaProprietary == VK_DRIVER_ID_NVIDIA_PROPRIETARY,
+              "vk_rt.h kDriverNvidiaProprietary drifted from the SDK enum");
 bool Context::has_cooperative_matrix() const { return impl_->coopmat; }
 bool Context::has_cooperative_matrix16() const { return impl_->coopmat16; }
 bool Context::has_cooperative_matrix8() const { return impl_->coopmat8; }
