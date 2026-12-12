@@ -281,7 +281,8 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
     // tried and miscomputes under RADV multi-subgroup workgroups; dropped.)
     lib_wmma = -1;
     const bool wmma_borealis = cx->driver_name().find("Borealis") != std::string::npos;
-    if (cx->has_cooperative_matrix16() && (std::getenv("STRATA_VK_WMMA") || wmma_borealis)) {
+    if (cx->has_cooperative_matrix16() && (std::getenv("STRATA_VK_WMMA") || wmma_borealis ||
+                                          cx->driver_id() == vk::Context::kDriverMesaRadv)) {
         static const char* kWmma[] = { "ink_linear_q8row_wmma", "ink_wmma_f32_to_f16" };
         lib_wmma = build(kWmma, (int)(sizeof(kWmma) / sizeof(kWmma[0])), common_src);
     } else if (cx->has_cooperative_matrix8() && std::getenv("STRATA_VK_WMMA")) {

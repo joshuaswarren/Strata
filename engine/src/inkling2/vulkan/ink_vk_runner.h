@@ -2588,8 +2588,9 @@ struct InkVulkanRunner {
                 }
                 // Cooperative-matrix tiled kernels (gen port: sf4/mx8/sk; GGUF stays situ).
                 // Metal's M>=48 path. Default on Borealis: SQ-10 prefill 124 -> 284 ppts
-                // (+129%) on Apple M5 Pro (G17S B1), ids bit-exact. Perf-neutral vs the TB16
-                // situ pair on RADV GFX1201 (measured 464 vs 473 ppts @512), off elsewhere.
+                // (+129%) on Apple M5 Pro (G17S B1), ids bit-exact. On RADV GFX1201 now
+                // measured faster as well (Inkling-2-Mini pf2048 524.6 vs 459.9 ppts, +14%;
+                // pf512 504 vs 460, +10%; decode ids identical) -> default-on on RADV too.
                 // STRATA_VK_MOE_MM=1/0 forces on/off; STRATA_VK_MOE_MM_SEL=1|2|3 selects gu|dn|both.
                 // STRATA_VK_MOE_MM_MIN_M overrides the M threshold. On Borealis the
                 // generic situ MoE pair intermittently device-losts (Asahi VM
@@ -2605,7 +2606,8 @@ struct InkVulkanRunner {
                     if (e0) return (e0[0] == '1') ? 3 : 0;
                     // IntelMesa opt-in: M8 tile variant is KLD-parity verified on B60
                     // (+20% prefill, decode bit-exact). M16 stays elsewhere.
-                    return (is_borealis || cx->driver_id() == vk::Context::kDriverIntelMesa) ? 3 : 0;
+                    return (is_borealis || is_radv ||
+                            cx->driver_id() == vk::Context::kDriverIntelMesa) ? 3 : 0;
                 }();
                 static const int mm_min_m = [this] {
                     const char* e = std::getenv("STRATA_VK_MOE_MM_MIN_M");
