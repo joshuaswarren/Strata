@@ -182,7 +182,8 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
     // without runtime shaderc leave the lib at -1 and dispatch falls back to the generic
     // kernel, which stays byte-identical.
     // Default-on only where measured faster: RADV GFX1201 +8.6% decode (RX 9070),
-    // Intel ANV +1.2% (Arc B60, stacked on #55). NVIDIA regresses hard (-65% decode
+    // Intel ANV +1.2% (Arc B60, stacked on #55), Borealis +4.1% (Apple M2 Max
+    // G14C B1, bitwise-identical logits). NVIDIA regresses hard (-65% decode
     // on RTX 5060 Ti, w7Z cross-test of bb41b091) so it stays generic there.
     // STRATA_VK_S4SK=1 opts in on unmeasured drivers; STRATA_VK_NO_S4SK=1 keeps the
     // generic pipelines on the same binary for A/B and wins over the opt-in.
@@ -192,7 +193,8 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
         (s4sk_env && s4sk_env[0] != 0
             ? s4sk_env[0] == 49
             : (cx->driver_id() == vk::Context::kDriverMesaRadv ||
-               cx->driver_id() == vk::Context::kDriverIntelMesa));
+               cx->driver_id() == vk::Context::kDriverIntelMesa ||
+               cx->driver_name().find("Borealis") != std::string::npos));
     if (mod && s4sk_on) {
         const auto* eds = mod->experts.data();
         const int npl = mod->man.c.n_phys, nex = mod->man.c.n_experts;
