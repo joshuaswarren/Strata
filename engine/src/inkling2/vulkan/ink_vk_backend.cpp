@@ -250,10 +250,17 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
     // must precede the prelude's declarations, so they are spliced in right
     // after #version. Optional: toolchains without the extension leave the
     // lib at -1 and the runner keeps the situ path.
-    if (cx->has_cooperative_matrix16() || cx->has_cooperative_matrix8()) {
-        static const char* kMoeMm[] = { "ink_moe_gu_mm_gen", "ink_moe_dn_mm_gen" };
-        static const char* kMoeMm8[] = { "ink_moe_gu_mm8_gen", "ink_moe_dn_mm8_gen" };
-        const char** mm_names = cx->has_cooperative_matrix16() ? kMoeMm : kMoeMm8;
+    if (cx->has_cooperative_matrix16() || cx->has_cooperative_matrix8() || cx->has_cooperative_matrix8x16()) {
+        // Three tile classes: 16x16x16 (NVIDIA/RADV), 8x8x8 (Apple G14C), and
+        // 8x16x16 (Intel ANV on Xe2/BMG - an unadvertised M16 request silently
+        // mis-lowers there, KLD 0.6185 vs CPU fp32 on B60). The _m8 stems are
+        // self-contained .comp + checked-in .spv so no-shaderc builds work too.
+        static const char* kMoeMm[]    = { "ink_moe_gu_mm_gen",  "ink_moe_dn_mm_gen"  };
+        static const char* kMoeMm8[]   = { "ink_moe_gu_mm8_gen", "ink_moe_dn_mm8_gen" };
+        static const char* kMoeMm8x16[] = { "ink_moe_gu_mm_m8",  "ink_moe_dn_mm_m8"  };
+        const char* const* mm_names = cx->has_cooperative_matrix16() ? kMoeMm
+                                    : cx->has_cooperative_matrix8()   ? kMoeMm8
+                                    : kMoeMm8x16;
         std::string mm_src = common_src;
         const size_t vp = mm_src.find('\n');
         if (vp != std::string::npos)

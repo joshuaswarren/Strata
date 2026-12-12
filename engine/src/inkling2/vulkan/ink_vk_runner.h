@@ -471,9 +471,16 @@ struct InkVulkanRunner {
         p_moe_dn_sk4    = cx->pipeline(lib_codecs, "ink_moe_dn_sk4");
         p_moe_gu_sk5    = cx->pipeline(lib_codecs, "ink_moe_gu_sk5");
         p_moe_dn_sk5    = cx->pipeline(lib_codecs, "ink_moe_dn_sk5");
-        const bool mm16 = cx->has_cooperative_matrix16();
-        p_moe_gu_mm_gen = lib_moe_mm >= 0 ? cx->pipeline(lib_moe_mm, mm16 ? "ink_moe_gu_mm_gen" : "ink_moe_gu_mm8_gen") : vk::Pipeline{};
-        p_moe_dn_mm_gen = lib_moe_mm >= 0 ? cx->pipeline(lib_moe_mm, mm16 ? "ink_moe_dn_mm_gen" : "ink_moe_dn_mm8_gen") : vk::Pipeline{};
+        // Three tile classes: 16x16x16 (_gen), 8x8x8 Apple (_mm8_gen),
+        // 8x16x16 Intel ANV (_mm_m8 - self-contained .comp + checked-in .spv).
+        const char* gu_stem = cx->has_cooperative_matrix16() ? "ink_moe_gu_mm_gen"
+                            : cx->has_cooperative_matrix8()   ? "ink_moe_gu_mm8_gen"
+                            : "ink_moe_gu_mm_m8";
+        const char* dn_stem = cx->has_cooperative_matrix16() ? "ink_moe_dn_mm_gen"
+                            : cx->has_cooperative_matrix8()   ? "ink_moe_dn_mm8_gen"
+                            : "ink_moe_dn_mm_m8";
+        p_moe_gu_mm_gen = lib_moe_mm >= 0 ? cx->pipeline(lib_moe_mm, gu_stem) : vk::Pipeline{};
+        p_moe_dn_mm_gen = lib_moe_mm >= 0 ? cx->pipeline(lib_moe_mm, dn_stem) : vk::Pipeline{};
 
         // Cooperative-matrix trunk GEMM (VK_KHR_cooperative_matrix, opt-in
         // via STRATA_VK_WMMA): gated on the driver feature + lib build.
@@ -2596,15 +2603,19 @@ struct InkVulkanRunner {
                     const char* e0 = std::getenv("STRATA_VK_MOE_MM");
                     if (e) return std::atoi(e);
                     if (e0) return (e0[0] == '1') ? 3 : 0;
-                    return is_borealis ? 3 : 0;
+                    // IntelMesa opt-in: M8 tile variant is KLD-parity verified on B60
+                    // (+20% prefill, decode bit-exact). M16 stays elsewhere.
+                    return (is_borealis || cx->driver_id() == vk::Context::kDriverIntelMesa) ? 3 : 0;
                 }();
                 static const int mm_min_m = [this] {
                     const char* e = std::getenv("STRATA_VK_MOE_MM_MIN_M");
                     return (e && std::atoi(e) > 0) ? std::atoi(e) : (is_borealis ? 4 : 48);
                 }();
-                const bool use_mm_gu = (mm_sel & 1) && (cx->has_cooperative_matrix16() || cx->has_cooperative_matrix8()) && lib_moe_mm >= 0 && M >= mm_min_m &&
+                const bool mm_ok = cx->has_cooperative_matrix16() || cx->has_cooperative_matrix8() ||
+                                   cx->has_cooperative_matrix8x16();
+                const bool use_mm_gu = (mm_sel & 1) && mm_ok && lib_moe_mm >= 0 && M >= mm_min_m &&
                                        ((layer_gu_mask[ip] | layer_dn_mask[ip]) & ~mm_supp) == 0;
-                const bool use_mm_dn = (mm_sel & 2) && (cx->has_cooperative_matrix16() || cx->has_cooperative_matrix8()) && lib_moe_mm >= 0 && M >= mm_min_m &&
+                const bool use_mm_dn = (mm_sel & 2) && mm_ok && lib_moe_mm >= 0 && M >= mm_min_m &&
                                        ((layer_gu_mask[ip] | layer_dn_mask[ip]) & ~mm_supp) == 0;
                 if (use_mm_gu) {
                     {
