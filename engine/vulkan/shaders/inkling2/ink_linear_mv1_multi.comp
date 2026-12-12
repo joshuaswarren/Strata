@@ -7,7 +7,7 @@
 // (slot 0 = in_q, 1 = in_k, 2 = in_v). Outputs go through two arrayed
 // bindings of four buffers each (y_idx 0..7). Per-row math is identical to
 // ink_linear_q8row_mv1 / ink_linear_bf16_mv1 / ink_linear_f32 (M==1 path):
-// same lane-strided vec4 dots, same simd_sum -> bit-exact.
+// same lane-strided vec4 dots; pf_sum32 preserves the simd_sum butterfly order -> bit-exact.
 // grid (ceil(maxN/32), n_mats), 256 threads: each subgroup does 4 rows.
 layout(local_size_x = 256) in;
 layout(set=0, binding=0) readonly buffer WB8  { int8_t w8[]; };
@@ -36,6 +36,41 @@ void store_row(int yidx, int row, float v) {
     if (yidx < 4) ya[yidx].y[row] = v; else yb[yidx - 4].y[row] = v;
 }
 
+
+// 32-lane butterfly sum, correct for ANY hardware subgroup size. On subgroups
+// < 32 lanes (e.g. ANV SIMD16) xor masks that would cross the subgroup fall
+// back to a shared-memory exchange with the same operand pairing/order ->
+// bit-exact vs sg32_sum.
+shared float pf_sh[256];
+float pf_sum32(float v, uint tid) {
+    if (gl_SubgroupSize >= 32u) {
+        v += subgroupShuffleXor(v, 1u); v += subgroupShuffleXor(v, 2u);
+        v += subgroupShuffleXor(v, 4u); v += subgroupShuffleXor(v, 8u);
+        v += subgroupShuffleXor(v, 16u);
+        return v;
+    }
+    pf_sh[tid] = v;
+    barrier();
+    for (uint m = 1u; m < 32u; m <<= 1u) {
+        v += pf_sh[tid ^ m];
+        barrier();
+        pf_sh[tid] = v;
+        barrier();
+    }
+    return v;
+}
+// threadgroup-wide sum over 256 threads via pf_sum32 + serial merge
+// (identical reduction structure to ops_tg_sum).
+float pf_tg_sum(float v, uint tid) {
+    v = pf_sum32(v, tid);
+    barrier();
+    if ((tid & 31u) == 0u) tg_sh_sum[tid >> 5] = v;
+    barrier();
+    float r = 0.0;
+    for (uint i = 0; i < 8u; ++i) r += tg_sh_sum[i];
+    return r;
+}
+
 void main() {
     const uvec4 md = meta[uint(pc.meta0) + gl_WorkGroupID.y];
     const uint wrel = md.x;
@@ -52,7 +87,7 @@ void main() {
             const float v = x[xb + d];
             ss += v * v;
         }
-        inv = inversesqrt(ops_tg_sum(ss, tid, 256u) / float(pc.K) + INK_RMS_EPS);
+        inv = inversesqrt(pf_tg_sum(ss, tid) / float(pc.K) + INK_RMS_EPS);
     }
     barrier();
     const int row0 = int(gl_WorkGroupID.x) * 32 + int(sg) * 4;
@@ -88,10 +123,10 @@ void main() {
             if (h2) a2 += dot(q4_at(b2+k4), x0) + dot(q4_at(b2+k4+4), x1) + dot(q4_at(b2+k4+8), x2) + dot(q4_at(b2+k4+12), x3);
             if (h3) a3 += dot(q4_at(b3+k4), x0) + dot(q4_at(b3+k4+4), x1) + dot(q4_at(b3+k4+8), x2) + dot(q4_at(b3+k4+12), x3);
         }
-        if (lane == 0) store_row(yidx, row0, simd_sum(a0) * sc0);
-        if (h1 && lane == 0) store_row(yidx, row0 + 1, simd_sum(a1) * sc1);
-        if (h2 && lane == 0) store_row(yidx, row0 + 2, simd_sum(a2) * sc2);
-        if (h3 && lane == 0) store_row(yidx, row0 + 3, simd_sum(a3) * sc3);
+        const float r0 = pf_sum32(a0, tid) * sc0; if (lane == 0) store_row(yidx, row0, r0);
+        const float r1 = pf_sum32(a1, tid) * sc1; if (h1 && lane == 0) store_row(yidx, row0 + 1, r1);
+        const float r2 = pf_sum32(a2, tid) * sc2; if (h2 && lane == 0) store_row(yidx, row0 + 2, r2);
+        const float r3 = pf_sum32(a3, tid) * sc3; if (h3 && lane == 0) store_row(yidx, row0 + 3, r3);
         return;
     }
     if (fmt == 1) {
@@ -123,10 +158,10 @@ void main() {
             if (h2) a2 += dot(bf16x4_at(b2 + k2*4), x0);
             if (h3) a3 += dot(bf16x4_at(b3 + k2*4), x0);
         }
-        if (lane == 0) store_row(yidx, row0, simd_sum(a0));
-        if (h1 && lane == 0) store_row(yidx, row0 + 1, simd_sum(a1));
-        if (h2 && lane == 0) store_row(yidx, row0 + 2, simd_sum(a2));
-        if (h3 && lane == 0) store_row(yidx, row0 + 3, simd_sum(a3));
+        const float r0 = pf_sum32(a0, tid); if (lane == 0) store_row(yidx, row0, r0);
+        const float r1 = pf_sum32(a1, tid); if (h1 && lane == 0) store_row(yidx, row0 + 1, r1);
+        const float r2 = pf_sum32(a2, tid); if (h2 && lane == 0) store_row(yidx, row0 + 2, r2);
+        const float r3 = pf_sum32(a3, tid); if (h3 && lane == 0) store_row(yidx, row0 + 3, r3);
         return;
     }
     {
@@ -145,9 +180,9 @@ void main() {
             if (h2) a2 += dot(vec4(w32[b2+e], w32[b2+e+1], w32[b2+e+2], w32[b2+e+3]), xv);
             if (h3) a3 += dot(vec4(w32[b3+e], w32[b3+e+1], w32[b3+e+2], w32[b3+e+3]), xv);
         }
-        if (lane == 0) store_row(yidx, row0, simd_sum(a0));
-        if (h1 && lane == 0) store_row(yidx, row0 + 1, simd_sum(a1));
-        if (h2 && lane == 0) store_row(yidx, row0 + 2, simd_sum(a2));
-        if (h3 && lane == 0) store_row(yidx, row0 + 3, simd_sum(a3));
+        const float r0 = pf_sum32(a0, tid); if (lane == 0) store_row(yidx, row0, r0);
+        const float r1 = pf_sum32(a1, tid); if (h1 && lane == 0) store_row(yidx, row0 + 1, r1);
+        const float r2 = pf_sum32(a2, tid); if (h2 && lane == 0) store_row(yidx, row0 + 2, r2);
+        const float r3 = pf_sum32(a3, tid); if (h3 && lane == 0) store_row(yidx, row0 + 3, r3);
     }
 }
