@@ -81516,7 +81516,7 @@
    "last_date": "",
    "status": "research",
    "owner": "engine/vulkan",
-   "note": "[auto] enable MoE matmul path (both sides); see STRATA_VK_MOE_MM_SEL",
+   "note": "[auto] force MoE coopmat matmul pair on/off; unset = on where measured faster (Borealis); see STRATA_VK_MOE_MM_SEL",
    "retire_after": "",
    "retired_in": ""
   },
