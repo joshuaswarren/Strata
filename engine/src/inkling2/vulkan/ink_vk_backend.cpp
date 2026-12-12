@@ -247,7 +247,7 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
     // must precede the prelude's declarations, so they are spliced in right
     // after #version. Optional: toolchains without the extension leave the
     // lib at -1 and the runner keeps the situ path.
-    {
+    if (cx->has_cooperative_matrix16()) {
         static const char* kMoeMm[] = { "ink_moe_gu_mm_gen", "ink_moe_dn_mm_gen" };
         std::string mm_src = common_src;
         const size_t vp = mm_src.find('\n');
@@ -268,7 +268,7 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
     // tried and miscomputes under RADV multi-subgroup workgroups; dropped.)
     lib_wmma = -1;
     const bool wmma_borealis = cx->driver_name().find("Borealis") != std::string::npos;
-    if (cx->has_cooperative_matrix() && (std::getenv("STRATA_VK_WMMA") || wmma_borealis)) {
+    if (cx->has_cooperative_matrix16() && (std::getenv("STRATA_VK_WMMA") || wmma_borealis)) {
         static const char* kWmma[] = { "ink_linear_q8row_wmma", "ink_wmma_f32_to_f16" };
         lib_wmma = build(kWmma, (int)(sizeof(kWmma) / sizeof(kWmma[0])), common_src);
         if (lib_wmma < 0) fprintf(stderr, "[ink_vk] wmma GLSL: %s\n", err.c_str());

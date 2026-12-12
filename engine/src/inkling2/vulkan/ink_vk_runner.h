@@ -427,7 +427,7 @@ struct InkVulkanRunner {
 
         // Cooperative-matrix trunk GEMM (VK_KHR_cooperative_matrix, opt-in
         // via STRATA_VK_WMMA): gated on the driver feature + lib build.
-        use_q8_wmma = cx->has_cooperative_matrix() && lib_wmma >= 0 &&
+        use_q8_wmma = cx->has_cooperative_matrix16() && lib_wmma >= 0 &&
                       !std::getenv("STRATA_VK_NOQ8WMMA");
         if (use_q8_wmma)
             p_lin_q8_wmma = cx->pipeline(lib_wmma, "ink_linear_q8row_wmma");
@@ -2505,9 +2505,9 @@ struct InkVulkanRunner {
                     if (e0) return (e0[0] == '1') ? 3 : 0;
                     return is_borealis ? 3 : 0;
                 }();
-                const bool use_mm_gu = (mm_sel & 1) && cx->has_cooperative_matrix() && lib_moe_mm >= 0 && M >= 48 &&
+                const bool use_mm_gu = (mm_sel & 1) && cx->has_cooperative_matrix16() && lib_moe_mm >= 0 && M >= 48 &&
                                        ((layer_gu_mask[ip] | layer_dn_mask[ip]) & ~mm_supp) == 0;
-                const bool use_mm_dn = (mm_sel & 2) && cx->has_cooperative_matrix() && lib_moe_mm >= 0 && M >= 48 &&
+                const bool use_mm_dn = (mm_sel & 2) && cx->has_cooperative_matrix16() && lib_moe_mm >= 0 && M >= 48 &&
                                        ((layer_gu_mask[ip] | layer_dn_mask[ip]) & ~mm_supp) == 0;
                 if (use_mm_gu) {
                     {

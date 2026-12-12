@@ -178,6 +178,7 @@ public:
     // VK_KHR_cooperative_matrix + supported types, queried at Context() time.
     // Phase 3's prefill GEMM (the mpp_mm equivalent) keys off this.
     bool has_cooperative_matrix() const;
+    bool has_cooperative_matrix16() const;
     int gpu_core_count() const;                  // shading units where reported (0 if unknown)
     uint64_t physical_memory_bytes() const;      // host RAM (sysconf), the UMA pool on Apple Silicon
     uint64_t recommended_working_set() const;    // device memory heap size
