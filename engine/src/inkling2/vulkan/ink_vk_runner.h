@@ -188,7 +188,7 @@ struct InkVulkanRunner {
     // MOE_TB 1 build of the generic pair, for M == 1 decode: one (token, expert) pair per expert
     // means the 4-token register block is dead weight. Bound on RADV GFX1201 (M=1 decode +7%) and
     // NVIDIA (RTX 5060 Ti decode +4%), byte-identical dumps; elsewhere these alias the 4-token pipelines.
-    vk::Pipeline p_moe_gu_m1, p_moe_dn_m1;
+    vk::Pipeline p_moe_gu_m1, p_moe_dn_m1, p_moe_gudn_m1;
     vk::Pipeline p_moe_gu_var_m1[6], p_moe_dn_var_m1[6];
     bool moe_var_ok[6] = {false, false, false, false, false, false};
     // 128 experts, top 8: an expert gets M * 8 / 128 tokens on average, so the 8-token block fills from M 128.
@@ -443,6 +443,7 @@ struct InkVulkanRunner {
                             ((is_intel_mesa || is_borealis) && !(moem1_env && moem1_env[0] == char(49)));
         p_moe_gu_m1     = moe_m1 ? cx->pipeline(lib_moe_m1, "ink_moe_gu_situ") : p_moe_gu;
         p_moe_dn_m1     = moe_m1 ? cx->pipeline(lib_moe_m1, "ink_moe_dn") : p_moe_dn;
+        p_moe_gudn_m1   = moe_m1 ? cx->pipeline(lib_moe_m1, "ink_moe_gudn") : p_moe_dn_m1;
         for (int vi = 0; vi < 6; ++vi) {
             moe_var_ok[vi] = lib_moe_var_m1[vi] >= 0;
             if (!moe_var_ok[vi]) continue;
@@ -2622,6 +2623,17 @@ struct InkVulkanRunner {
                                        ((layer_gu_mask[ip] | layer_dn_mask[ip]) & ~mm_supp) == 0;
                 const bool use_mm_dn = (mm_sel & 2) && mm_ok && lib_moe_mm >= 0 && M >= mm_min_m &&
                                        ((layer_gu_mask[ip] | layer_dn_mask[ip]) & ~mm_supp) == 0;
+                // Fused gu+situ+dn single dispatch: one workgroup per unique expert,
+                // acts stay in shared memory; dn phase limited to pure-sf4 layers.
+                // Default ON on NVIDIA (5060 Ti decode +3~6%, bit-exact ids);
+                // STRATA_VK_NO_MOE_FUSED=1 is the kill switch. Untested on RADV/Intel/M1.
+                static const bool moe_fused_no = [] {
+                    const char* e = std::getenv("STRATA_VK_NO_MOE_FUSED");
+                    return e && e[0] == '1';
+                }();
+                const bool moe_fused_m1 = !moe_fused_no && is_nvidia && M == 1 &&
+                                          lib_moe_m1 >= 0 &&
+                                          layer_dn_mask[ip] == (1u << 15);
                 if (use_mm_gu) {
                     {
                         vk::Dispatch d;
@@ -2652,6 +2664,18 @@ struct InkVulkanRunner {
                                       mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
                             ds.push_back(std::move(d));
                         }
+                    } else if (moe_fused_m1) {
+                        // One dispatch for gu+situ+dn: grid (1, n_uniq<=8), acts stay in
+                        // shared memory; topk_w moves to binding 10. reduce8 still runs below.
+                        vk::Dispatch d;
+                        d.p = &p_moe_gudn_m1;
+                        d.grid[0] = 1; d.grid[1] = 8; d.tg[0] = 512;
+                        d.args = {vk::Arg::BArr(mod->sec4_piece_bufs.data(), (int)mod->sec4_piece_bufs.size(), 0),
+                                  vk::Arg::B(mod->expert_dev_buf, ex_off), vk::Arg::B(b_mlp_in),
+                                  vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
+                                  vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h),
+                                  vk::Arg::B(b_moe_yp), vk::Arg::B(b_topk_w)};
+                        ds.push_back(std::move(d));
                     } else {
                         vk::Dispatch d;
                         // vk V1: generic situ kernel covers every codec; codec-specialized
@@ -2710,7 +2734,7 @@ struct InkVulkanRunner {
                                       mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
                             ds.push_back(std::move(d));
                         }
-                    } else {
+                    } else if (!moe_fused_m1) {
                         vk::Dispatch d;
                         // vk V1: generic situ dn kernel covers every codec.
                         {
