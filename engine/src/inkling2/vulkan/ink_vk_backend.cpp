@@ -83,7 +83,7 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
     // Codecs family (queried from lib_codecs).
     static const char* kCodecs[] = {
         "ink_argmax_part_reduce", "ink_linear_bf16_mv", "ink_linear_bf16_mv1",
-        "ink_linear_f32", "ink_linear_q8row_mv", "ink_linear_q8row_mv1",
+        "ink_linear_f32", "ink_linear_f32_x4", "ink_linear_q8row_mv", "ink_linear_q8row_mv1",
         "ink_linear_sk_mv_2", "ink_linear_sk_mv_3", "ink_linear_sk_mv_4",
         "ink_linear_sk_mv_5", "ink_linear_sk_mv_6", "ink_linear_sk_mv_8",
         "ink_moe_plan", "ink_moe_reduce8", "ink_unembed_argmax_bf16",

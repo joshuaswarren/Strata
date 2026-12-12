@@ -1,0 +1,45 @@
+// ink_linear_f32_x4.comp - fused M==1 matvec: up to 4 f32 mats sharing one x buffer.
+// grid (ceil(maxN/4), nm, 1), 128 threads. Each grid.y slot = one mat: own W offset
+// (into the bound sec1 blob), x offset, N and K from push constants. Bit-exact vs
+// ink_linear_f32 M==1: same ascending-k acc order and the same simd_sum tail.
+layout(local_size_x = 128) in;
+layout(set=0, binding=0) readonly buffer WB { float w[]; };
+layout(set=0, binding=1) readonly buffer XB { float x[]; };
+layout(set=0, binding=2) writeonly buffer Y0 { float y0[]; };
+layout(set=0, binding=3) writeonly buffer Y1 { float y1[]; };
+layout(set=0, binding=4) writeonly buffer Y2 { float y2[]; };
+layout(set=0, binding=5) writeonly buffer Y3 { float y3[]; };
+layout(push_constant) uniform PC {
+    int n0; int n1; int n2; int n3;
+    int k0; int k1; int k2; int k3;
+    uint wo0; uint wo1; uint wo2; uint wo3;
+    uint xo0; uint xo1; uint xo2; uint xo3;
+    int nm;
+} pc;
+
+void main() {
+    const uint sg = (gl_LocalInvocationIndex >> 5u), lane = (gl_LocalInvocationIndex & 31u);
+    const int mi = int(gl_WorkGroupID.y);
+    if (mi >= pc.nm) return;
+    const int N = (mi == 0) ? pc.n0 : (mi == 1) ? pc.n1 : (mi == 2) ? pc.n2 : pc.n3;
+    const int row = int(gl_WorkGroupID.x) * 4 + int(sg);
+    if (row >= N) return;
+    const int K = (mi == 0) ? pc.k0 : (mi == 1) ? pc.k1 : (mi == 2) ? pc.k2 : pc.k3;
+    const uint wo = (mi == 0) ? pc.wo0 : (mi == 1) ? pc.wo1 : (mi == 2) ? pc.wo2 : pc.wo3;
+    const uint xo = (mi == 0) ? pc.xo0 : (mi == 1) ? pc.xo1 : (mi == 2) ? pc.xo2 : pc.xo3;
+    const uint wb = wo + uint(row) * uint(K);
+    const int K4 = K >> 2;
+    float acc = 0.0;
+    for (int k = int(lane); k < K4; k += 32) {
+        const uint e = uint(k) * 4;
+        acc += dot(vec4(w[wb+e], w[wb+e+1], w[wb+e+2], w[wb+e+3]),
+                   vec4(x[xo+e], x[xo+e+1], x[xo+e+2], x[xo+e+3]));
+    }
+    const float v = simd_sum(acc);
+    if (lane == 0) {
+        if (mi == 0) y0[row] = v;
+        else if (mi == 1) y1[row] = v;
+        else if (mi == 2) y2[row] = v;
+        else y3[row] = v;
+    }
+}
