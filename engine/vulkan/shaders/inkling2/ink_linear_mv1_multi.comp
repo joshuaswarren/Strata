@@ -1,0 +1,153 @@
+// ink_linear_mv1_multi.comp - fused multi-output M=1 linear for the per-layer
+// projection block: one workgroup-y slice per mat. meta[meta0 + mat] =
+// { w_rel_bytes, x_slot, N, fmt | (y_idx << 8) } where fmt is
+// 0 = Q8_ROW, 1 = BF16, 2 = F32 (host-side InkTensorInfo mapping).
+// Weights are one buffer bound at the group base; w_rel is the mat's byte
+// offset inside it. x is one buffer; the mat reads at slot * koff/voff floats
+// (slot 0 = in_q, 1 = in_k, 2 = in_v). Outputs go through two arrayed
+// bindings of four buffers each (y_idx 0..7). Per-row math is identical to
+// ink_linear_q8row_mv1 / ink_linear_bf16_mv1 / ink_linear_f32 (M==1 path):
+// same lane-strided vec4 dots, same simd_sum -> bit-exact.
+// grid (ceil(maxN/32), n_mats), 256 threads: each subgroup does 4 rows.
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer WB8  { int8_t w8[]; };
+layout(set=0, binding=0) readonly buffer WB16 { uint16_t w16[]; };
+layout(set=0, binding=0) readonly buffer WB32 { float w32[]; };
+layout(set=0, binding=1) readonly buffer XB { float x[]; };
+layout(set=0, binding=2) writeonly buffer YA { float y[]; } ya[4];
+layout(set=0, binding=3) writeonly buffer YB { float y[]; } yb[4];
+layout(set=0, binding=4) readonly buffer MB { uvec4 meta[]; };
+layout(set=0, binding=5) readonly buffer NWQ { float nwq[]; };
+layout(set=0, binding=6) readonly buffer NWK { float nwk[]; };
+layout(set=0, binding=7) readonly buffer NWV { float nwv[]; };
+layout(push_constant) uniform PC { int meta0; int K; int M; int koff; int voff; int nfold; } pc;
+
+vec4 q4_at(uint eidx) {
+    return vec4(float(w8[eidx]), float(w8[eidx+1]), float(w8[eidx+2]), float(w8[eidx+3]));
+}
+vec4 bf16x4_at(uint eidx) {
+    return vec4(bf16_to_f32(uint(w16[eidx])), bf16_to_f32(uint(w16[eidx + 1])),
+                bf16_to_f32(uint(w16[eidx + 2])), bf16_to_f32(uint(w16[eidx + 3])));
+}
+float nw_at(int slot, uint e) {
+    return slot == 0 ? nwq[e] : (slot == 1 ? nwk[e] : nwv[e]);
+}
+void store_row(int yidx, int row, float v) {
+    if (yidx < 4) ya[yidx].y[row] = v; else yb[yidx - 4].y[row] = v;
+}
+
+void main() {
+    const uvec4 md = meta[uint(pc.meta0) + gl_WorkGroupID.y];
+    const uint wrel = md.x;
+    const uint xb = md.y == 0u ? 0u : (md.y == 1u ? uint(pc.koff) : uint(pc.voff));
+    const int N = int(md.z);
+    const int fmt = int(md.w & 255u), yidx = int(md.w >> 8u);
+    const uint sg = (gl_LocalInvocationIndex >> 5u), lane = (gl_LocalInvocationIndex & 31u);
+    const uint tid = gl_LocalInvocationIndex;
+    const int xslot = int(md.y);
+    float inv = 0.0;
+    if (pc.nfold != 0) {
+        float ss = 0.0;
+        for (uint d = tid; d < uint(pc.K); d += 256u) {
+            const float v = x[xb + d];
+            ss += v * v;
+        }
+        inv = inversesqrt(ops_tg_sum(ss, tid, 256u) / float(pc.K) + INK_RMS_EPS);
+    }
+    barrier();
+    const int row0 = int(gl_WorkGroupID.x) * 32 + int(sg) * 4;
+    if (row0 >= N) return;
+    const bool h1 = (row0 + 1) < N, h2 = (row0 + 2) < N, h3 = (row0 + 3) < N;
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    if (fmt == 0) {
+        const uint scb = wrel >> 2;
+        const float sc0 = w32[scb + uint(row0)];
+        const float sc1 = h1 ? w32[scb + uint(row0) + 1u] : 0.0;
+        const float sc2 = h2 ? w32[scb + uint(row0) + 2u] : 0.0;
+        const float sc3 = h3 ? w32[scb + uint(row0) + 3u] : 0.0;
+        const uint qbase = wrel + uint(N) * 4u;
+        const uint b0 = qbase + uint(row0) * uint(pc.K);
+        const uint b1 = qbase + uint(row0 + (h1 ? 1 : 0)) * uint(pc.K);
+        const uint b2 = qbase + uint(row0 + (h2 ? 2 : 0)) * uint(pc.K);
+        const uint b3 = qbase + uint(row0 + (h3 ? 3 : 0)) * uint(pc.K);
+        const int K16 = pc.K >> 4;
+        for (int k = int(lane); k < K16; k += 32) {
+            const uint k4 = uint(k) * 16;
+            vec4 x0 = vec4(x[xb+k4], x[xb+k4+1], x[xb+k4+2], x[xb+k4+3]);
+            vec4 x1 = vec4(x[xb+k4+4], x[xb+k4+5], x[xb+k4+6], x[xb+k4+7]);
+            vec4 x2 = vec4(x[xb+k4+8], x[xb+k4+9], x[xb+k4+10], x[xb+k4+11]);
+            vec4 x3 = vec4(x[xb+k4+12], x[xb+k4+13], x[xb+k4+14], x[xb+k4+15]);
+            if (pc.nfold != 0) {
+                x0 = (x0 * inv) * vec4(nw_at(xslot, k4), nw_at(xslot, k4+1), nw_at(xslot, k4+2), nw_at(xslot, k4+3));
+                x1 = (x1 * inv) * vec4(nw_at(xslot, k4+4), nw_at(xslot, k4+5), nw_at(xslot, k4+6), nw_at(xslot, k4+7));
+                x2 = (x2 * inv) * vec4(nw_at(xslot, k4+8), nw_at(xslot, k4+9), nw_at(xslot, k4+10), nw_at(xslot, k4+11));
+                x3 = (x3 * inv) * vec4(nw_at(xslot, k4+12), nw_at(xslot, k4+13), nw_at(xslot, k4+14), nw_at(xslot, k4+15));
+            }
+            a0 += dot(q4_at(b0+k4), x0) + dot(q4_at(b0+k4+4), x1) + dot(q4_at(b0+k4+8), x2) + dot(q4_at(b0+k4+12), x3);
+            if (h1) a1 += dot(q4_at(b1+k4), x0) + dot(q4_at(b1+k4+4), x1) + dot(q4_at(b1+k4+8), x2) + dot(q4_at(b1+k4+12), x3);
+            if (h2) a2 += dot(q4_at(b2+k4), x0) + dot(q4_at(b2+k4+4), x1) + dot(q4_at(b2+k4+8), x2) + dot(q4_at(b2+k4+12), x3);
+            if (h3) a3 += dot(q4_at(b3+k4), x0) + dot(q4_at(b3+k4+4), x1) + dot(q4_at(b3+k4+8), x2) + dot(q4_at(b3+k4+12), x3);
+        }
+        if (lane == 0) store_row(yidx, row0, simd_sum(a0) * sc0);
+        if (h1 && lane == 0) store_row(yidx, row0 + 1, simd_sum(a1) * sc1);
+        if (h2 && lane == 0) store_row(yidx, row0 + 2, simd_sum(a2) * sc2);
+        if (h3 && lane == 0) store_row(yidx, row0 + 3, simd_sum(a3) * sc3);
+        return;
+    }
+    if (fmt == 1) {
+        const uint wb = wrel >> 1;
+        const int K8 = pc.K >> 3;
+        const uint b0 = wb + uint(row0) * uint(pc.K);
+        const uint b1 = wb + uint(row0 + (h1 ? 1 : 0)) * uint(pc.K);
+        const uint b2 = wb + uint(row0 + (h2 ? 2 : 0)) * uint(pc.K);
+        const uint b3 = wb + uint(row0 + (h3 ? 3 : 0)) * uint(pc.K);
+        for (int k = int(lane); k < K8; k += 32) {
+            const uint k2 = uint(k) * 2;
+            vec4 x0 = vec4(x[xb+k2*4], x[xb+k2*4+1], x[xb+k2*4+2], x[xb+k2*4+3]);
+            vec4 x1 = vec4(x[xb+k2*4+4], x[xb+k2*4+5], x[xb+k2*4+6], x[xb+k2*4+7]);
+            if (pc.nfold != 0) {
+                x0 = (x0 * inv) * vec4(nw_at(xslot, k2*4), nw_at(xslot, k2*4+1), nw_at(xslot, k2*4+2), nw_at(xslot, k2*4+3));
+                x1 = (x1 * inv) * vec4(nw_at(xslot, k2*4+4), nw_at(xslot, k2*4+5), nw_at(xslot, k2*4+6), nw_at(xslot, k2*4+7));
+            }
+            a0 += dot(bf16x4_at(b0 + k2*4), x0) + dot(bf16x4_at(b0 + k2*4 + 4), x1);
+            if (h1) a1 += dot(bf16x4_at(b1 + k2*4), x0) + dot(bf16x4_at(b1 + k2*4 + 4), x1);
+            if (h2) a2 += dot(bf16x4_at(b2 + k2*4), x0) + dot(bf16x4_at(b2 + k2*4 + 4), x1);
+            if (h3) a3 += dot(bf16x4_at(b3 + k2*4), x0) + dot(bf16x4_at(b3 + k2*4 + 4), x1);
+        }
+        if ((pc.K & 4) != 0 && lane == 0) {
+            const uint k2 = uint(K8) * 2;
+            vec4 x0 = vec4(x[xb+k2*4], x[xb+k2*4+1], x[xb+k2*4+2], x[xb+k2*4+3]);
+            if (pc.nfold != 0) x0 = (x0 * inv) * vec4(nw_at(xslot, k2*4), nw_at(xslot, k2*4+1), nw_at(xslot, k2*4+2), nw_at(xslot, k2*4+3));
+            a0 += dot(bf16x4_at(b0 + k2*4), x0);
+            if (h1) a1 += dot(bf16x4_at(b1 + k2*4), x0);
+            if (h2) a2 += dot(bf16x4_at(b2 + k2*4), x0);
+            if (h3) a3 += dot(bf16x4_at(b3 + k2*4), x0);
+        }
+        if (lane == 0) store_row(yidx, row0, simd_sum(a0));
+        if (h1 && lane == 0) store_row(yidx, row0 + 1, simd_sum(a1));
+        if (h2 && lane == 0) store_row(yidx, row0 + 2, simd_sum(a2));
+        if (h3 && lane == 0) store_row(yidx, row0 + 3, simd_sum(a3));
+        return;
+    }
+    {
+        const uint wb = (wrel >> 2);
+        const int K4 = pc.K >> 2;
+        const uint b0 = wb + uint(row0) * uint(pc.K);
+        const uint b1 = wb + uint(row0 + (h1 ? 1 : 0)) * uint(pc.K);
+        const uint b2 = wb + uint(row0 + (h2 ? 2 : 0)) * uint(pc.K);
+        const uint b3 = wb + uint(row0 + (h3 ? 3 : 0)) * uint(pc.K);
+        for (int k = int(lane); k < K4; k += 32) {
+            const uint e = uint(k) * 4;
+            vec4 xv = vec4(x[xb+e], x[xb+e+1], x[xb+e+2], x[xb+e+3]);
+            if (pc.nfold != 0) xv = (xv * inv) * vec4(nw_at(xslot, e), nw_at(xslot, e+1), nw_at(xslot, e+2), nw_at(xslot, e+3));
+            a0 += dot(vec4(w32[b0+e], w32[b0+e+1], w32[b0+e+2], w32[b0+e+3]), xv);
+            if (h1) a1 += dot(vec4(w32[b1+e], w32[b1+e+1], w32[b1+e+2], w32[b1+e+3]), xv);
+            if (h2) a2 += dot(vec4(w32[b2+e], w32[b2+e+1], w32[b2+e+2], w32[b2+e+3]), xv);
+            if (h3) a3 += dot(vec4(w32[b3+e], w32[b3+e+1], w32[b3+e+2], w32[b3+e+3]), xv);
+        }
+        if (lane == 0) store_row(yidx, row0, simd_sum(a0));
+        if (h1 && lane == 0) store_row(yidx, row0 + 1, simd_sum(a1));
+        if (h2 && lane == 0) store_row(yidx, row0 + 2, simd_sum(a2));
+        if (h3 && lane == 0) store_row(yidx, row0 + 3, simd_sum(a3));
+    }
+}

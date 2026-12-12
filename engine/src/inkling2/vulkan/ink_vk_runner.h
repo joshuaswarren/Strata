@@ -160,6 +160,15 @@ struct InkVulkanRunner {
     vk::Pipeline p_lin_bf16_mv1, p_lin_bf16_mv, p_lin_bf16_mm8, p_lin_bf16_mm;
     vk::Pipeline p_lin_q8_mv1, p_lin_q8_mv, p_lin_q8_mm8, p_lin_q8_mm;
     vk::Pipeline p_lin_f32, p_lin_f32_mm, p_lin_f32_exact_mm;
+    // Fused multi-output M=1 projection GEMV (ink_linear_mv1_multi): one
+    // dispatch covers the whole in_q/in_k/in_v block per layer.
+    vk::Pipeline p_lin_mv1_multi;
+    vk::Buffer b_pfmeta;
+    vk::Buffer pf_ya4[4], pf_yb4[4];
+    uint8_t pf_nmats[64]{};
+    uint64_t pf_wbase[64]{};
+    int pf_maxn[64]{};
+    bool pf_fuse = false;
     vk::Pipeline p_lin_sk[9], p_lin_sk5_mm8, p_lin_sk6_mm8;
     vk::Pipeline p_unemb_argmax_q8, p_unemb_argmax_bf16, p_unemb_argmax_sk6, p_argmax_part;
     vk::Pipeline p_unemb_argmax_m_q8, p_unemb_argmax_m_bf16, p_unemb_argmax_m_sk6, p_argmax_part_m;
@@ -358,6 +367,46 @@ struct InkVulkanRunner {
         p_lin_q8_mm8   = cx->pipeline(lib_codecs, "ink_linear_q8row_mm8");
         p_lin_q8_mm    = cx->pipeline(lib_codecs, "ink_linear_q8row_mm");
         p_lin_f32      = cx->pipeline(lib_codecs, "ink_linear_f32");
+        p_lin_mv1_multi = cx->pipeline(lib_codecs, "ink_linear_mv1_multi");
+        pf_fuse = p_lin_mv1_multi.handle != nullptr && std::getenv("STRATA_VK_PROJFUSE");
+        if (pf_fuse) {
+            b_pfmeta = cx->alloc(64 * 8 * sizeof(uint32_t) * 4);
+            uint32_t* mt = b_pfmeta.as<uint32_t>();
+            const uint64_t wadj = (uint64_t)(mod->sec1_off - mod->sec1_map_off);
+            struct PfEnt { const char* suf; int xslot, yidx; };
+            static const PfEnt kPfEnts[8] = {
+                {".attn.wq_du.weight", 0, 0}, {".attn.wk_dv.weight", 1, 1},
+                {".attn.wv_dv.weight", 2, 2}, {".attn.wr_du.weight", 0, 3},
+                {".attn.attn_sink_proj.weight", 0, 4}, {".attn.gate_attn.weight", 0, 5},
+                {".attn.k_sconv.weight_proj", 1, 6}, {".attn.v_sconv.weight_proj", 2, 7},
+            };
+            for (int l = 0; l < mod->man.c.n_phys && l < 64; ++l) {
+                const std::string lp = "model.llm.layers." + std::to_string(l);
+                uint64_t wmin = ~0ull, wmax = 0, wo[8];
+                uint32_t mi[8][4]; int nm = 0;
+                for (const PfEnt& e : kPfEnts) {
+                    const std::string tn = lp + e.suf;
+                    if (!mod->man.has(tn)) continue;
+                    const auto& ti = mod->man.get(tn);
+                    const int f = ti.fmt == FMT_Q8ROW ? 0 : ti.fmt == FMT_BF16 ? 1 : ti.fmt == FMT_F32 ? 2 : -1;
+                    if (f < 0 || ti.cols() != mod->man.c.hidden || (int)ti.shape.size() != 2 ||
+                        (wo[nm] = wadj + ti.off, (wo[nm] & 3) != 0)) { nm = 0; break; }
+                    mi[nm][1] = (uint32_t)e.xslot;
+                    mi[nm][2] = (uint32_t)ti.rows();
+                    mi[nm][3] = (uint32_t)f | ((uint32_t)e.yidx << 8);
+                    wmin = std::min(wmin, wo[nm]); wmax = std::max(wmax, wo[nm] + ti.bytes);
+                    ++nm;
+                }
+                const int need = mod->man.has(lp + ".attn.k_sconv.weight_proj") ? 8 : 6;
+                if (nm != need || wmax - wmin > mod->sec1_buf.span_at(wmin)) continue;
+                pf_nmats[l] = (uint8_t)nm; pf_wbase[l] = wmin;
+                for (int j = 0; j < nm; ++j) {
+                    pf_maxn[l] = std::max(pf_maxn[l], (int)mi[j][2]);
+                    mi[j][0] = (uint32_t)(wo[j] - wmin);
+                    std::memcpy(mt + (l * 8 + j) * 4, mi[j], 16);
+                }
+            }
+        }
         p_lin_f32_mm   = cx->pipeline(lib_codecs, "ink_linear_f32_mm");
         p_lin_f32_exact_mm = cx->pipeline(lib_codecs, "ink_linear_f32_exact_mm");
         p_unemb_argmax_q8   = cx->pipeline(lib_codecs, "ink_unembed_argmax_q8row");
@@ -705,6 +754,8 @@ struct InkVulkanRunner {
         b_vd_taps   = cx->alloc_device(MB * 32 * 4);
         b_sinks        = cx->alloc_device(MB * c.n_head * 4);
         b_gate_attn    = cx->alloc_device(MB * (c.n_head * c.head_dim) * 4);
+        pf_ya4[0] = b_q; pf_ya4[1] = b_k_raw; pf_ya4[2] = b_v_raw; pf_ya4[3] = b_r;
+        pf_yb4[0] = b_sinks; pf_yb4[1] = b_gate_attn; pf_yb4[2] = b_kd_taps; pf_yb4[3] = b_vd_taps;
         b_attn_out     = cx->alloc_device(MB * (c.n_head * c.head_dim) * 4);
         b_attn_part_o  = cx->alloc_device(32ul * c.n_head * 8ul * c.head_dim * 4);
         b_attn_part_ml = cx->alloc_device(32ul * c.n_head * 8ul * 2ul * 4);
@@ -1601,16 +1652,27 @@ struct InkVulkanRunner {
 
             const std::string p = "model.llm.layers." + std::to_string(ip);
             const bool is_swa = (c.is_swa[ip] != 0);
+            // Norm-fold: when the fused mv1 GEMV will dispatch, the 3 input RMSNorms
+            // are folded into it (identical (x*inv)*nw element math -> bit-exact).
+            const bool pf_ok = (M == 1 && pf_fuse && pf_nmats[ip] && !use_mpp);
+            const vk::Buffer* pf_xsrc = &b_in3;
+            vk::Arg pf_nw[3] = {vk::Arg::B(b_in3), vk::Arg::B(b_in3), vk::Arg::B(b_in3)};
+            int pf_nfold = 0;
             const int save_ring = (step.record_verify_ring && n_active_slots == 1 && M <= 8) ? 1 : 0;
 
             // Attention-Residual mix + optional 3-way concurrent loop controllers + input RMSNorm
             // Fused attn_res_mix_norm eliminates ~90 barriers/token when !has_msgs!
             if (!has_msgs) {
                 if (ip == 0) {
-                    vk::Dispatch d;
-                    d.p = &p_rms_norm; d.grid[0] = (uint32_t)M; d.tg[0] = 256;
-                    d.args = {vk::Arg::B(b_cur), mod->tw(p + ".attn_norm.weight"), vk::Arg::B(b_in3), vk::Arg::V(D)};
-                    ds.push_back(std::move(d));
+                    if (pf_ok) {
+                        pf_xsrc = &b_cur; pf_nfold = 1;
+                        pf_nw[0] = pf_nw[1] = pf_nw[2] = mod->tw(p + ".attn_norm.weight");
+                    } else {
+                        vk::Dispatch d;
+                        d.p = &p_rms_norm; d.grid[0] = (uint32_t)M; d.tg[0] = 256;
+                        d.args = {vk::Arg::B(b_cur), mod->tw(p + ".attn_norm.weight"), vk::Arg::B(b_in3), vk::Arg::V(D)};
+                        ds.push_back(std::move(d));
+                    }
                 } else {
                     const int nq = is_swa ? 1 : 3;
                     vk::Dispatch d;
@@ -1776,14 +1838,20 @@ struct InkVulkanRunner {
                                   vk::Arg::B(b_cat, dst_off)};
                         ds.push_back(std::move(d));
                     }
-                    for (int j = 0; j < 3; ++j) {
-                        const size_t dst_off = (size_t)j * M_stride * 4;
-                        std::string nkey = is_swa ? (p + ".attn_norm.weight") : (p + "." + nnames[j]);
-                        vk::Dispatch dn;
-                        dn.barrier = (j == 0);
-                        dn.p = &p_rms_norm; dn.grid[0] = (uint32_t)M; dn.tg[0] = 256;
-                        dn.args = {vk::Arg::B(b_cat, dst_off), mod->tw(nkey), vk::Arg::B(b_in3, dst_off), vk::Arg::V(D)};
-                        ds.push_back(std::move(dn));
+                    if (pf_ok) {
+                        pf_xsrc = &b_cat; pf_nfold = 1;
+                        for (int j = 0; j < 3; ++j)
+                            pf_nw[j] = mod->tw(is_swa ? (p + ".attn_norm.weight") : (p + "." + nnames[j]));
+                    } else {
+                        for (int j = 0; j < 3; ++j) {
+                            const size_t dst_off = (size_t)j * M_stride * 4;
+                            std::string nkey = is_swa ? (p + ".attn_norm.weight") : (p + "." + nnames[j]);
+                            vk::Dispatch dn;
+                            dn.barrier = (j == 0);
+                            dn.p = &p_rms_norm; dn.grid[0] = (uint32_t)M; dn.tg[0] = 256;
+                            dn.args = {vk::Arg::B(b_cat, dst_off), mod->tw(nkey), vk::Arg::B(b_in3, dst_off), vk::Arg::V(D)};
+                            ds.push_back(std::move(dn));
+                        }
                     }
                 }
             }
@@ -1895,17 +1963,35 @@ struct InkVulkanRunner {
                     ds.push_back(std::move(dv));
                 }
             } else {
-                // ALL 6-8 projections read from b_in3 and write disjoint outputs -> run 100% CONCURRENTLY on Apple Silicon!
-                push_trunk_linear(ds, p + ".attn.wq_du.weight", in_q, vk::Arg::B(b_q), M, -1, true);
-                push_trunk_linear(ds, p + ".attn.wk_dv.weight", in_k, vk::Arg::B(b_k_raw), M, -1, false);
-                push_trunk_linear(ds, p + ".attn.wv_dv.weight", in_v, vk::Arg::B(b_v_raw), M, -1, false);
-                push_trunk_linear(ds, p + ".attn.wr_du.weight", in_q, vk::Arg::B(b_r), M, -1, false);
-                push_trunk_linear(ds, p + ".attn.attn_sink_proj.weight", in_q, vk::Arg::B(b_sinks), M, -1, false);
-                push_trunk_linear(ds, p + ".attn.gate_attn.weight", in_q, vk::Arg::B(b_gate_attn), M, -1, false);
+                if (M == 1 && pf_nmats[ip]) {
+                    const int xk = (is_swa && !has_msgs) ? 0 : M_stride;
+                    const int xv = (is_swa && !has_msgs) ? 0 : 2 * M_stride;
+                    vk::Dispatch df;
+                    df.barrier = true;
+                    df.p = &p_lin_mv1_multi;
+                    df.grid[0] = (uint32_t)((pf_maxn[ip] + 31) / 32);
+                    df.grid[1] = pf_nmats[ip];
+                    df.tg[0] = 256;
+                    df.args = {vk::Arg::B(mod->sec1_buf, pf_wbase[ip]), vk::Arg::B(*pf_xsrc),
+                               vk::Arg::BArr(pf_ya4, 4, 2), vk::Arg::BArr(pf_yb4, 4, 3),
+                               vk::Arg::B(b_pfmeta),
+                               pf_nw[0], pf_nw[1], pf_nw[2],
+                               vk::Arg::V(ip * 8), vk::Arg::V(D), vk::Arg::V(1), vk::Arg::V(xk), vk::Arg::V(xv),
+                               vk::Arg::V(pf_nfold)};
+                    ds.push_back(std::move(df));
+                } else {
+                    // ALL 6-8 projections read from b_in3 and write disjoint outputs -> run 100% CONCURRENTLY on Apple Silicon!
+                    push_trunk_linear(ds, p + ".attn.wq_du.weight", in_q, vk::Arg::B(b_q), M, -1, true);
+                    push_trunk_linear(ds, p + ".attn.wk_dv.weight", in_k, vk::Arg::B(b_k_raw), M, -1, false);
+                    push_trunk_linear(ds, p + ".attn.wv_dv.weight", in_v, vk::Arg::B(b_v_raw), M, -1, false);
+                    push_trunk_linear(ds, p + ".attn.wr_du.weight", in_q, vk::Arg::B(b_r), M, -1, false);
+                    push_trunk_linear(ds, p + ".attn.attn_sink_proj.weight", in_q, vk::Arg::B(b_sinks), M, -1, false);
+                    push_trunk_linear(ds, p + ".attn.gate_attn.weight", in_q, vk::Arg::B(b_gate_attn), M, -1, false);
 
-                if (!is_swa) {
-                    push_trunk_linear(ds, p + ".attn.k_sconv.weight_proj", in_k, vk::Arg::B(b_kd_taps), M, -1, false);
-                    push_trunk_linear(ds, p + ".attn.v_sconv.weight_proj", in_v, vk::Arg::B(b_vd_taps), M, -1, false);
+                    if (!is_swa) {
+                        push_trunk_linear(ds, p + ".attn.k_sconv.weight_proj", in_k, vk::Arg::B(b_kd_taps), M, -1, false);
+                        push_trunk_linear(ds, p + ".attn.v_sconv.weight_proj", in_v, vk::Arg::B(b_vd_taps), M, -1, false);
+                    }
                 }
             }
 
