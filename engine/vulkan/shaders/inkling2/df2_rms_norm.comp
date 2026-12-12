@@ -1,0 +1,20 @@
+// df2_rms_norm.comp - RMSNorm [R, 2304]. grid (R, 1, 1), 256 threads.
+// Port of ink_metal_dflash2.metal:df2_rms_norm.
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer XI { float x_in[]; };
+layout(set=0, binding=1) readonly buffer WB { float w[]; };
+layout(set=0, binding=2) writeonly buffer YO { float y_out[]; };
+
+void main() {
+    const uint r = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint xp0 = r * uint(DF2_H);
+    float ss = 0.0;
+    for (uint d = tid; d < uint(DF2_H); d += 256u) {
+        const float v = x_in[xp0 + d];
+        ss += v * v;
+    }
+    const float inv = inversesqrt(ops_tg_sum(ss, tid, 256u) * (1.0 / float(DF2_H)) + DF2_EPS);
+    for (uint d = tid; d < uint(DF2_H); d += 256u)
+        y_out[xp0 + d] = x_in[xp0 + d] * inv * w[d];
+}

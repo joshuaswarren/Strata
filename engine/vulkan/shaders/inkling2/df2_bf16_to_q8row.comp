@@ -1,0 +1,25 @@
+// df2_bf16_to_q8row.comp - bf16 [N, K] -> Q8_ROW split (int8 codes + f32 scales).
+// grid (N, 1, 1), 256 threads. Port of ink_metal_dflash2.metal:df2_bf16_to_q8row.
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer Src { uint16_t src[]; };
+layout(set=0, binding=1) writeonly buffer DQ { int8_t dst_q[]; };
+layout(set=0, binding=2) writeonly buffer DS { float dst_sc[]; };
+layout(push_constant) uniform PC { int N; int K; } pc;
+
+void main() {
+    const uint r = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    if (int(r) >= pc.N) return;
+    const uint base = r * uint(pc.K);
+    float mx = 0.0;
+    for (int k = int(tid); k < pc.K; k += 256)
+        mx = max(mx, abs(df2_bf16f(uint(src[base + uint(k)]))));
+    const float gmx = df2_tg_max256(mx, tid);
+    const float sc = (gmx > 0.0) ? (gmx / 127.0) : 1.0;
+    const float inv = (gmx > 0.0) ? (127.0 / gmx) : 0.0;
+    if (tid == 0u) dst_sc[r] = sc;
+    for (int k = int(tid); k < pc.K; k += 256) {
+        dst_q[base + uint(k)] =
+            int8_t(clamp(int(roundEven(df2_bf16f(uint(src[base + uint(k)])) * inv)), -127, 127));
+    }
+}

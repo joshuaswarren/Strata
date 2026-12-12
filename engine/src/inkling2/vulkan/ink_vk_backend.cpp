@@ -286,8 +286,21 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
     };
     lib_ops_fp8 = build(kOpsFp8, (int)(sizeof(kOpsFp8) / sizeof(kOpsFp8[0])), common_src);
     if (lib_ops_fp8 < 0) fprintf(stderr, "[ink_vk] ops_fp8 GLSL: %s\n", err.c_str());
-    // vision / dflash2 / mpp families not ported yet - gated off everywhere.
-    lib_vis = lib_dflash2 = lib_mpp = -1;
+    // DFlash2 block-diffusion drafter set (optional - the runner engages it only
+    // for page16k packs on supported hw; slice 1 = ingest/init/conv kernels).
+    static const char* kDf2[] = {
+        "df2_bf16_to_q8row", "df2_copy_q8row_unembed", "df2_sk6_to_q8row",
+        "df2_pack_taps4", "df2_ctx_kv_store", "df2_init_block_bf16",
+        "df2_init_block_q8row", "df2_rms_norm", "df2_conv_pre",
+        "df2_conv_post_add", "df2_swiglu",
+    };
+    std::string df2_src;
+    if (read_all(sh + "/ink_dflash2_common.glsl", df2_src)) {
+        lib_dflash2 = build(kDf2, (int)(sizeof(kDf2) / sizeof(kDf2[0])), common_src + df2_src);
+        if (lib_dflash2 < 0) fprintf(stderr, "[ink_vk] dflash2 GLSL: %s\n", err.c_str());
+    }
+    // vision / mpp families not ported yet - gated off everywhere.
+    lib_vis = lib_mpp = -1;
     ops_src_text.clear();
     return true;
 }
