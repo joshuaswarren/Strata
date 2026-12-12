@@ -162,7 +162,7 @@ struct InkVulkanRunner {
     // Pipelines
     vk::Pipeline p_lin_bf16_mv1, p_lin_bf16_mv, p_lin_bf16_mm8, p_lin_bf16_mm;
     vk::Pipeline p_lin_q8_mv1, p_lin_q8_mv, p_lin_q8_mm8, p_lin_q8_mm;
-    vk::Pipeline p_lin_f32, p_lin_f32_mm, p_lin_f32_exact_mm;
+    vk::Pipeline p_lin_f32, p_lin_f32_mm, p_lin_f32_exact_mm, p_lin_f32_x4;
     vk::Pipeline p_lin_sk[9], p_lin_sk5_mm8, p_lin_sk6_mm8;
     vk::Pipeline p_unemb_argmax_q8, p_unemb_argmax_bf16, p_unemb_argmax_sk6, p_argmax_part;
     vk::Pipeline p_unemb_argmax_m_q8, p_unemb_argmax_m_bf16, p_unemb_argmax_m_sk6, p_argmax_part_m;
@@ -361,6 +361,7 @@ struct InkVulkanRunner {
         p_lin_q8_mm8   = cx->pipeline(lib_codecs, "ink_linear_q8row_mm8");
         p_lin_q8_mm    = cx->pipeline(lib_codecs, "ink_linear_q8row_mm");
         p_lin_f32      = cx->pipeline(lib_codecs, "ink_linear_f32");
+        p_lin_f32_x4   = cx->pipeline(lib_codecs, "ink_linear_f32_x4");
         p_lin_f32_mm   = cx->pipeline(lib_codecs, "ink_linear_f32_mm");
         p_lin_f32_exact_mm = cx->pipeline(lib_codecs, "ink_linear_f32_exact_mm");
         p_unemb_argmax_q8   = cx->pipeline(lib_codecs, "ink_unembed_argmax_q8row");
@@ -1335,6 +1336,58 @@ struct InkVulkanRunner {
         push_linear(ds, ti, mod->tw(name), x_arg, y_arg, N, K, M, barrier, exact_f32);
     }
 
+    // Fused M==1 f32 matvec: up to 4 independent mats that read ONE shared x
+    // buffer (each at its own x/w offset) written by ink_linear_f32_x4.comp.
+    // Bit-exact vs the individual ink_linear_f32 dispatches (same per-lane
+    // ascending-k accumulation + simd_sum tail). Falls back to plain
+    // push_trunk_linear calls when any member isn't FMT_F32 or M != 1.
+    void push_linear_f32_x4(std::vector<vk::Dispatch>& ds,
+                            const std::string names[4], int nm,
+                            const vk::Buffer& xbuf, const size_t xoff[4],
+                            const vk::Arg y[4], int M, bool barrier) {
+        static const int en_x4 = [] {
+            const char* e = std::getenv("STRATA_VK_F32X4");
+            return e && e[0] == '1';
+        }();
+        bool ok = M == 1 && nm >= 2 && en_x4;
+        for (int i = 0; ok && i < nm; ++i) {
+            const auto& ti = mod->man.get(names[i]);
+            ok = ti.fmt == FMT_F32 && (ti.cols() & 3) == 0 &&
+                 (xoff[i] & 3) == 0;
+        }
+        if (!ok) {
+            for (int i = 0; i < nm; ++i)
+                push_trunk_linear(ds, names[i], vk::Arg::B(xbuf, xoff[i]), y[i], M, -1, i == 0 && barrier);
+            return;
+        }
+        const size_t wbase = (size_t)(mod->sec1_off - mod->sec1_map_off);
+        int ns[4] = {0, 0, 0, 0}, ks[4] = {0, 0, 0, 0};
+        int wos[4] = {0, 0, 0, 0}, xos[4] = {0, 0, 0, 0};
+        int maxn = 0;
+        for (int i = 0; i < nm; ++i) {
+            const auto& ti = mod->man.get(names[i]);
+            ns[i] = (int)ti.rows();
+            ks[i] = (int)ti.cols();
+            wos[i] = (int)((wbase + ti.off) / 4);
+            xos[i] = (int)(xoff[i] / 4);
+            if (ns[i] > maxn) maxn = ns[i];
+        }
+        vk::Dispatch d;
+        d.barrier = barrier;
+        d.p = &p_lin_f32_x4;
+        d.grid[0] = (uint32_t)((maxn + 3) / 4);
+        d.grid[1] = (uint32_t)nm;
+        d.tg[0] = 128;
+        d.args = {vk::Arg::B(mod->sec1_buf), vk::Arg::B(xbuf),
+                  y[0], y[nm > 1 ? 1 : 0], y[nm > 2 ? 2 : 0], y[nm > 3 ? 3 : 0],
+                  vk::Arg::V(ns[0]), vk::Arg::V(ns[1]), vk::Arg::V(ns[2]), vk::Arg::V(ns[3]),
+                  vk::Arg::V(ks[0]), vk::Arg::V(ks[1]), vk::Arg::V(ks[2]), vk::Arg::V(ks[3]),
+                  vk::Arg::V(wos[0]), vk::Arg::V(wos[1]), vk::Arg::V(wos[2]), vk::Arg::V(wos[3]),
+                  vk::Arg::V(xos[0]), vk::Arg::V(xos[1]), vk::Arg::V(xos[2]), vk::Arg::V(xos[3]),
+                  vk::Arg::V(nm)};
+        ds.push_back(std::move(d));
+    }
+
     struct InkMppMmArgs {
         int M, N, K, out_stride;
     };
@@ -1723,21 +1776,27 @@ struct InkVulkanRunner {
                             ds.push_back(std::move(df));
                         }
                     } else {
-                        for (int j = 0; j < 3; ++j) {
-                            const size_t coff = (size_t)j * (size_t)M * 2 * D * 4;
-                            const size_t goff = (size_t)j * (size_t)M * c.gate_rank * 4;
-                            push_trunk_linear(ds, p + ".controllers." + cnames[j] + ".down_weight",
-                                              vk::Arg::B(b_cat, coff), vk::Arg::B(b_ctrl_gate, goff), M, -1, (j == 0));
+                        {
+                            const std::string dn[4] = {p + ".controllers." + cnames[0] + ".down_weight",
+                                                       p + ".controllers." + cnames[1] + ".down_weight",
+                                                       p + ".controllers." + cnames[2] + ".down_weight", ""};
+                            const size_t dxo[4] = {0, (size_t)M * 2 * D * 4, 2 * (size_t)M * 2 * D * 4, 0};
+                            const size_t gs = (size_t)M * c.gate_rank * 4;
+                            const vk::Arg dy[4] = {vk::Arg::B(b_ctrl_gate), vk::Arg::B(b_ctrl_gate, gs),
+                                                   vk::Arg::B(b_ctrl_gate, 2 * gs), vk::Arg::B(b_ctrl_gate)};
+                            push_linear_f32_x4(ds, dn, 3, b_cat, dxo, dy, M, true);
                         }
                         // Run ALL 3 (attn, k, v) gain & forget GEMMs CONCURRENTLY into b_cat[0..5], then 3-way concurrent fuse_norm (-96 barriers)!
                         for (int j = 0; j < 3; ++j) {
                             const size_t goff = (size_t)j * (size_t)M * c.gate_rank * 4;
                             const size_t sg_off = (size_t)(2 * j + 0) * M_stride * 4;
                             const size_t sf_off = (size_t)(2 * j + 1) * M_stride * 4;
-                            push_trunk_linear(ds, p + ".controllers." + cnames[j] + ".gain_weight",
-                                              vk::Arg::B(b_ctrl_gate, goff), vk::Arg::B(b_cat, sg_off), M, -1, (j == 0));
-                            push_trunk_linear(ds, p + ".controllers." + cnames[j] + ".forget_weight",
-                                              vk::Arg::B(b_ctrl_gate, goff), vk::Arg::B(b_cat, sf_off), M, -1, false);
+                            const std::string gf[4] = {p + ".controllers." + cnames[j] + ".gain_weight",
+                                                       p + ".controllers." + cnames[j] + ".forget_weight", "", ""};
+                            const size_t gxo[4] = {goff, goff, 0, 0};
+                            const vk::Arg gy[4] = {vk::Arg::B(b_cat, sg_off), vk::Arg::B(b_cat, sf_off),
+                                                   vk::Arg::B(b_cat, sg_off), vk::Arg::B(b_cat, sf_off)};
+                            push_linear_f32_x4(ds, gf, 2, b_ctrl_gate, gxo, gy, M, j == 0);
                         }
                         const int order[3] = {1, 2, 0};
                         for (int oi = 0; oi < 3; ++oi) {
@@ -1758,11 +1817,15 @@ struct InkVulkanRunner {
                         }
                     }
                 } else {
-                    for (int j = 0; j < 3; ++j) {
-                        const size_t coff = (size_t)j * (size_t)M * 2 * D * 4;
-                        const size_t goff = (size_t)j * (size_t)M * c.gate_rank * 4;
-                        push_trunk_linear(ds, p + ".controllers." + cnames[j] + ".down_weight",
-                                          vk::Arg::B(b_cat, coff), vk::Arg::B(b_ctrl_gate, goff), M, -1, (j == 0));
+                    {
+                        const std::string dn[4] = {p + ".controllers." + cnames[0] + ".down_weight",
+                                                   p + ".controllers." + cnames[1] + ".down_weight",
+                                                   p + ".controllers." + cnames[2] + ".down_weight", ""};
+                        const size_t dxo[4] = {0, (size_t)M * 2 * D * 4, 2 * (size_t)M * 2 * D * 4, 0};
+                        const size_t gs = (size_t)M * c.gate_rank * 4;
+                        const vk::Arg dy[4] = {vk::Arg::B(b_ctrl_gate), vk::Arg::B(b_ctrl_gate, gs),
+                                               vk::Arg::B(b_ctrl_gate, 2 * gs), vk::Arg::B(b_ctrl_gate)};
+                        push_linear_f32_x4(ds, dn, 3, b_cat, dxo, dy, M, true);
                     }
                     // 40-core parallel ink_ctrl_gf_64 (144 TGs each!) writing to scratch b_cat[0..2] -> ALL 3 run 100% CONCURRENTLY even for is_swa (-12 barriers!)
                     for (int j = 0; j < 3; ++j) {
@@ -2270,10 +2333,14 @@ struct InkVulkanRunner {
                         ds.push_back(std::move(df));
                     } else {
                         push_trunk_linear(ds, p + ".controllers.mlp.down_weight", vk::Arg::B(b_cat), vk::Arg::B(b_ctrl_gate), M);
-                        push_trunk_linear(ds, p + ".controllers.mlp.gain_weight",
-                                          vk::Arg::B(b_ctrl_gate), vk::Arg::B(b_wo_raw), M, -1, true);
-                        push_trunk_linear(ds, p + ".controllers.mlp.forget_weight",
-                                          vk::Arg::B(b_ctrl_gate), vk::Arg::B(b_wo), M, -1, false);
+                        {
+                            const std::string gf[4] = {p + ".controllers.mlp.gain_weight",
+                                                       p + ".controllers.mlp.forget_weight", "", ""};
+                            const size_t gxo[4] = {0, 0, 0, 0};
+                            const vk::Arg gy[4] = {vk::Arg::B(b_wo_raw), vk::Arg::B(b_wo),
+                                                   vk::Arg::B(b_wo_raw), vk::Arg::B(b_wo)};
+                            push_linear_f32_x4(ds, gf, 2, b_ctrl_gate, gxo, gy, M, true);
+                        }
                         vk::Dispatch df;
                         df.p = &p_ctrl_fuse_norm; df.grid[0] = (uint32_t)M; df.tg[0] = 256;
                         df.args = {vk::Arg::B(b_mlp_in), vk::Arg::B(b_msgs, (size_t)3 * M_stride * 4),
