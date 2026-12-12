@@ -81719,6 +81719,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_VK_NO_SEC4_UNI",
+   "backends": [
+    "vulkan"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/vulkan/ink_vk_backend.cpp",
+     "line": 163,
+     "backend": "vulkan",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-12",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-12",
+   "status": "rollback",
+   "owner": "w7T",
+   "note": "kill switch: nonuniformEXT indexing of the MoE sec4 SSBO array instead of workgroup-uniform indexing on IntelMesa (PR #72)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_VK_OVERLAP",
    "backends": [
     "cuda-hip"
