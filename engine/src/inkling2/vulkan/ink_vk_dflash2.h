@@ -538,8 +538,9 @@ struct InkVulkanDFlash2 {
             } else {
                 const int Vp = mod->man.c.vocab_padded;
                 push_fn(p_init_q8, 8, 1, 1, 256,
-                        {vk::Arg::B(mod->sec1_buf, ei.off), vk::Arg::B(mod->sec1_buf, en.off),
-                         vk::Arg::B(mask_row), vk::Arg::B(b_x), vk::Arg::V(anchor_tok), vk::Arg::V(Vp)}, true);
+                        {vk::Arg::B(mod->sec1_buf, ei.off), vk::Arg::B(mod->sec1_buf, ei.off + (size_t)Vp * 4),
+                         vk::Arg::B(mod->sec1_buf, en.off), vk::Arg::B(mask_row), vk::Arg::B(b_x),
+                         vk::Arg::V(anchor_tok)}, true);
             }
 
             for (int l = 0; l < kLayers; ++l) {
