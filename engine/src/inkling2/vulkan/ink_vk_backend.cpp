@@ -128,9 +128,16 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
     static const char* kQ8Vec[] = { "ink_linear_q8row_mv" };
     lib_q8vec = build(kQ8Vec, 1, common_src + "\n#define INK_Q8ROW_VEC 1\n");
     if (lib_q8vec < 0) { err = "q8vec GLSL: " + err; return false; }
-    // Bit-arithmetic E2M1 decode on NVIDIA only (ink_moe_common.glsl, INK_E2M1_BITS).
-    std::string moe_defs =
-        cx->device_name().find("NVIDIA") != std::string::npos ? "\n#define INK_E2M1_BITS 1\n" : "\n";
+    // Bit-arithmetic E2M1 decode (ink_moe_common.glsl, INK_E2M1_BITS): avoids the dynamically
+    // indexed kE2M1 local array. Default-on where measured faster (NVIDIA; RADV GFX1201 +4.2%
+    // decode on RX 9070, moe_dn -3.7% dispatch GPU time, decode-id fingerprint identical).
+    // STRATA_VK_E2M1_BITS=1 forces bit decode on other drivers, =0 forces the table back on.
+    const char* e2m1_env = std::getenv("STRATA_VK_E2M1_BITS");
+    const bool e2m1_bits = e2m1_env && e2m1_env[0] != 0
+        ? e2m1_env[0] == '1'
+        : (cx->device_name().find("NVIDIA") != std::string::npos ||
+           cx->driver_id() == vk::Context::kDriverMesaRadv);
+    std::string moe_defs = e2m1_bits ? "\n#define INK_E2M1_BITS 1\n" : "\n";
     // u32 view of the sec4 weight stream (INK_SEC4_U32): 1 load per weight word instead of 4 byte
     // loads + shifts. Safe only when every expert's body_off AND dn_off is 4-aligned (the loader
     // 64-aligns body_off by construction; dn_off is artifact metadata). Default-on only where the

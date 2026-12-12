@@ -81455,6 +81455,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_VK_E2M1_BITS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/vulkan/ink_vk_backend.cpp",
+     "line": 135,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "engine/vulkan",
+   "note": "1 forces bit-arithmetic E2M1 nibble decode (INK_E2M1_BITS) on any driver; 0 forces the kE2M1 table. Default-on for NVIDIA and RADV (measured +4.2% decode RX 9070).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_VK_MOE_MM",
    "backends": [
     "cuda-hip"
