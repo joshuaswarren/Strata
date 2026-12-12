@@ -2584,6 +2584,12 @@ struct InkVulkanRunner {
                 // (+129%) on Apple M5 Pro (G17S B1), ids bit-exact. Perf-neutral vs the TB16
                 // situ pair on RADV GFX1201 (measured 464 vs 473 ppts @512), off elsewhere.
                 // STRATA_VK_MOE_MM=1/0 forces on/off; STRATA_VK_MOE_MM_SEL=1|2|3 selects gu|dn|both.
+                // STRATA_VK_MOE_MM_MIN_M overrides the M threshold. On Borealis the
+                // generic situ MoE pair intermittently device-losts (Asahi VM
+                // timeout, VkResult -4) at M >= 4; the coopmat pair is bit-exact
+                // (same decode fingerprint as situ at M=2 and M=4) and stable
+                // through at least parallel=12, so it takes over at M >= 4 there.
+                // Elsewhere the situ path is healthy below Metal's M>=48 crossover.
                 const uint32_t mm_supp = 0x1817Cu;  // bits {2,3,4,5,6,8,15,16}
                 static const int mm_sel = [this] {
                     const char* e = std::getenv("STRATA_VK_MOE_MM_SEL");
@@ -2592,9 +2598,13 @@ struct InkVulkanRunner {
                     if (e0) return (e0[0] == '1') ? 3 : 0;
                     return is_borealis ? 3 : 0;
                 }();
-                const bool use_mm_gu = (mm_sel & 1) && (cx->has_cooperative_matrix16() || cx->has_cooperative_matrix8()) && lib_moe_mm >= 0 && M >= 48 &&
+                static const int mm_min_m = [this] {
+                    const char* e = std::getenv("STRATA_VK_MOE_MM_MIN_M");
+                    return (e && std::atoi(e) > 0) ? std::atoi(e) : (is_borealis ? 4 : 48);
+                }();
+                const bool use_mm_gu = (mm_sel & 1) && (cx->has_cooperative_matrix16() || cx->has_cooperative_matrix8()) && lib_moe_mm >= 0 && M >= mm_min_m &&
                                        ((layer_gu_mask[ip] | layer_dn_mask[ip]) & ~mm_supp) == 0;
-                const bool use_mm_dn = (mm_sel & 2) && (cx->has_cooperative_matrix16() || cx->has_cooperative_matrix8()) && lib_moe_mm >= 0 && M >= 48 &&
+                const bool use_mm_dn = (mm_sel & 2) && (cx->has_cooperative_matrix16() || cx->has_cooperative_matrix8()) && lib_moe_mm >= 0 && M >= mm_min_m &&
                                        ((layer_gu_mask[ip] | layer_dn_mask[ip]) & ~mm_supp) == 0;
                 if (use_mm_gu) {
                     {
