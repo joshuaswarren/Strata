@@ -1339,7 +1339,7 @@ struct InkVulkanRunner {
                 d.grid[0] = (uint32_t)((N + 15) / 16);
                 d.tg[0] = 256;
             } else if (use_q8_wmma && (N & 15) == 0 && (K & 15) == 0 &&
-                       (M & 15) == 0 && K <= 4608) {
+                       (M & 15) == 0 && K <= 4608 && (!is_radv || M >= 48)) {
                 // WMMA tile path (RDNA4 16x16x16): x -> xf16 first (the B
                 // operand must come from device memory on this driver), then
                 // one subgroup per workgroup computes a 16x16 N x M tile.
