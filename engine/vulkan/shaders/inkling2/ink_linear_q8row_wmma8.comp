@@ -1,0 +1,60 @@
+// ink_linear_q8row_wmma8.comp - 8x8x8 KHR coopmat int8 trunk GEMM.
+// Port of ink_linear_q8row_wmma for devices advertising
+// VK_KHR_cooperative_matrix without a 16x16x16 f16->f32 combination (Apple
+// G14C/Borealis: native 8x8x8 only). Same 16x16 n x m tile and K-order
+// accumulation as the 16x16 build (bit-identical); the tile is four 8x8
+// fragments accumulated in registers by the single subgroup.
+// grid (ceil(N/16), ceil(M/16)), 32 thr = 1 subgroup per WG (RADV: coopMatLoad
+// with a nonzero element offset into shared memory miscomputes, so each WG
+// stages its own A tile at offset 0). A = (int8 w[n][k] * wsc[n]) staged f16;
+// B = x^T column-major KxM f16 direct from device memory (pre-converted by
+// ink_wmma_f32_to_f16). C[n][m] stores column-major -> y[m][n].
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_EXT_shader_16bit_storage : enable
+layout(local_size_x = 32) in;
+layout(set=0, binding=0) readonly buffer WB { int8_t w[]; };
+layout(set=0, binding=0) readonly buffer WBS { float wsc[]; };
+layout(set=0, binding=1) readonly buffer XB { float16_t x[]; };
+layout(set=0, binding=2) writeonly buffer YB { float y[]; };
+layout(push_constant) uniform PC { int N; int K; int M; } pc;
+shared float16_t a_lds[256];
+
+void main() {
+    const int lane = int(gl_LocalInvocationIndex & 31u);
+    const int mTile = int(gl_WorkGroupID.y) * 16;
+    const int nTile = int(gl_WorkGroupID.x) * 16;
+    if (nTile >= pc.N) return;
+    const uint qb = uint(pc.N) * 4;
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc[4];
+    for (int i = 0; i < 4; ++i)
+        acc[i] = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    for (int k0 = 0; k0 < pc.K; k0 += 16) {
+        barrier();
+        for (int e = int(lane); e < 256; e += 32) {
+            const int an = e >> 4, ak = e & 15;
+            a_lds[e] = float16_t(
+                float(w[qb + uint(nTile + an) * uint(pc.K) + uint(k0 + ak)]) * wsc[nTile + an]);
+        }
+        barrier();
+        for (int kk = 0; kk < 2; ++kk) {
+            for (int mf = 0; mf < 2; ++mf) {
+                coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> a;
+                coopMatLoad(a, a_lds, uint(mf * 128 + kk * 8), 16u,
+                            gl_CooperativeMatrixLayoutRowMajor);
+                for (int nf = 0; nf < 2; ++nf) {
+                    coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> b;
+                    coopMatLoad(b, x,
+                                uint(mTile + nf * 8) * uint(pc.K) + uint(k0 + kk * 8),
+                                uint(pc.K), gl_CooperativeMatrixLayoutColumnMajor);
+                    acc[mf * 2 + nf] = coopMatMulAdd(a, b, acc[mf * 2 + nf]);
+                }
+            }
+        }
+    }
+    for (int mf = 0; mf < 2; ++mf)
+        for (int nf = 0; nf < 2; ++nf)
+            coopMatStore(acc[mf * 2 + nf], y,
+                         uint(mTile + nf * 8) * uint(pc.N) + uint(nTile + mf * 8),
+                         uint(pc.N), gl_CooperativeMatrixLayoutColumnMajor);
+}

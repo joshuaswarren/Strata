@@ -102,6 +102,7 @@ struct Context::Impl {
     VkDeviceSize max_storage_range = 0;
     bool coopmat = false;
     bool coopmat16 = false;  // native 16x16x16 f16->f32 subgroup coopmat
+    bool coopmat8 = false;   // native 8x8x8 f16->f32 subgroup coopmat
     uint32_t host_visible_type = UINT32_MAX;   // preferred memory type index
     uint32_t device_local_host_visible_type = UINT32_MAX;
     uint64_t host_import_align = 0;  // minImportedHostPointerAlignment (0 = ext absent)
@@ -357,17 +358,20 @@ Context::Context() : impl_(new Impl) {
                     p.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
                 if (np) qcm(i.phys, &np, pr.data());
                 for (const auto& p : pr) {
-                    if (p.MSize == 16 && p.NSize == 16 && p.KSize == 16 &&
-                        p.scope == VK_SCOPE_SUBGROUP_KHR &&
-                        p.AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
-                        p.BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
-                        p.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
-                        p.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR)
+                    if (p.scope != VK_SCOPE_SUBGROUP_KHR ||
+                        p.AType != VK_COMPONENT_TYPE_FLOAT16_KHR ||
+                        p.BType != VK_COMPONENT_TYPE_FLOAT16_KHR ||
+                        p.CType != VK_COMPONENT_TYPE_FLOAT32_KHR ||
+                        p.ResultType != VK_COMPONENT_TYPE_FLOAT32_KHR)
+                        continue;
+                    if (p.MSize == 16 && p.NSize == 16 && p.KSize == 16)
                         i.coopmat16 = true;
+                    if (p.MSize == 8 && p.NSize == 8 && p.KSize == 8)
+                        i.coopmat8 = true;
                 }
             }
-            fprintf(stderr, "strata-vk: coopmat16x16x16-f16=%u\n",
-                    (unsigned)i.coopmat16);
+            fprintf(stderr, "strata-vk: coopmat16x16x16-f16=%u coopmat8x8x8-f16=%u\n",
+                    (unsigned)i.coopmat16, (unsigned)i.coopmat8);
         }
 #endif
 #endif
@@ -503,6 +507,7 @@ static_assert(Context::kDriverMesaRadv == VK_DRIVER_ID_MESA_RADV,
               "vk_rt.h kDriverMesaRadv drifted from the SDK enum");
 bool Context::has_cooperative_matrix() const { return impl_->coopmat; }
 bool Context::has_cooperative_matrix16() const { return impl_->coopmat16; }
+bool Context::has_cooperative_matrix8() const { return impl_->coopmat8; }
 int Context::gpu_core_count() const { return 0; }  // vendor-specific; fill per-device
 uint64_t Context::physical_memory_bytes() const {
     return (uint64_t)sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE);
