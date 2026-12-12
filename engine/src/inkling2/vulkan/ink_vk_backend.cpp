@@ -155,6 +155,15 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
         for (const auto& ed : mod->experts)
             if ((ed.body_off & 3ull) || (ed.dn_off & 3u)) { sec4_u32 = false; break; }
     if (sec4_u32) moe_defs += "#define INK_SEC4_U32 1\n";
+    // INK_SEC4_UNIFORM (IntelMesa): the sec4 chunk index is workgroup-uniform in the
+    // situ pair (uexp[WorkGroupID.y]), so dynamic-uniform indexing is legal and
+    // skips the bindless descriptor path nonuniformEXT forces. Bit-exact (same
+    // bytes read). kMoe situ libs only; the mm libs keep nonuniformEXT pending
+    // their own measurement.
+    const char* no_uni = std::getenv("STRATA_VK_NO_SEC4_UNI");
+    const bool anv_uni = cx->driver_id() == vk::Context::kDriverIntelMesa &&
+                         !(no_uni && no_uni[0] == '1');
+    if (anv_uni) moe_defs += "#define INK_SEC4_UNIFORM 1\n";
     lib_moe = build(kMoe, (int)(sizeof(kMoe) / sizeof(kMoe[0])), common_src + moe_defs + moe_src);
     if (lib_moe < 0) { err = "moe GLSL: " + err; return false; }
     // Prefill copy of the same pair with more tokens per weight pass (ink_moe_common.glsl, MOE_TB). Builds without
@@ -260,7 +269,13 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
             mm_src.insert(vp + 1,
                           "#extension GL_KHR_cooperative_matrix : require\n"
                           "#extension GL_KHR_memory_scope_semantics : require\n");
-        lib_moe_mm = build(mm_names, 2, mm_src + moe_defs + moe_src);
+        std::string mm_defs = moe_defs;
+        if (anv_uni) {
+            const std::string u = "#define INK_SEC4_UNIFORM 1\n";
+            const size_t up = mm_defs.find(u);
+            if (up != std::string::npos) mm_defs.erase(up, u.size());
+        }
+        lib_moe_mm = build(mm_names, 2, mm_src + mm_defs + moe_src);
         if (lib_moe_mm < 0) fprintf(stderr, "[ink_vk] moe mm GLSL: %s\n", err.c_str());
     }
 
