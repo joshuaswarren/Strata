@@ -2484,6 +2484,9 @@ struct InkVulkanRunner {
                 // Metal's M>=48 path. Default on Borealis: SQ-10 prefill 124 -> 284 ppts
                 // (+129%) on Apple M5 Pro (G17S B1), ids bit-exact. Perf-neutral vs the TB16
                 // situ pair on RADV GFX1201 (measured 464 vs 473 ppts @512), off elsewhere.
+                // ANV Xe2 B60 measured via STRATA_VK_MOE_MM=1: +26% prefill (102.4 -> 129.1
+                // ppts @256) but materially wrong logits vs CPU fp32 reference (kld-eval
+                // n=127: Mean KLD 0.618 vs situ 0.002, top-1 43.3% vs 93.7%) — stays opt-in.
                 // STRATA_VK_MOE_MM=1/0 forces on/off; STRATA_VK_MOE_MM_SEL=1|2|3 selects gu|dn|both.
                 const uint32_t mm_supp = 0x1817Cu;  // bits {2,3,4,5,6,8,15,16}
                 static const int mm_sel = [this] {
