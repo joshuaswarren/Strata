@@ -376,7 +376,13 @@ struct InkVulkanRunner {
         const bool moe_pf8 = is_apple10 || is_nvidia || cx->device_name().find("GFX1201") != std::string::npos;
         p_moe_gu_pf     = moe_pf8 ? cx->pipeline(lib_moe_pf, "ink_moe_gu_situ") : p_moe_gu;
         p_moe_dn_pf     = moe_pf8 ? cx->pipeline(lib_moe_pf, "ink_moe_dn") : p_moe_dn;
-        const bool moe_m1 = is_radv || is_nvidia;
+        // M=1 decode block (MOE_TB 1) on drivers where it was measured faster: RADV +7%, NVIDIA
+        // +4%. ANV on Arc Pro B60 opts in by default; STRATA_VK_NO_MOEM1=1 keeps the MOE_TB 4
+        // build on the same binary for A/B. Bit-exact: per-token sums keep order (ink_moe_common).
+        const bool is_intel_mesa = cx->driver_id() == vk::Context::kDriverIntelMesa;
+        const char* moem1_env = std::getenv("STRATA_VK_NO_MOEM1");
+        const bool moe_m1 = is_radv || is_nvidia ||
+                            (is_intel_mesa && !(moem1_env && moem1_env[0] == char(49)));
         p_moe_gu_m1     = moe_m1 ? cx->pipeline(lib_moe_m1, "ink_moe_gu_situ") : p_moe_gu;
         p_moe_dn_m1     = moe_m1 ? cx->pipeline(lib_moe_m1, "ink_moe_dn") : p_moe_dn;
         p_moe_gu_sk23   = cx->pipeline(lib_codecs, "ink_moe_gu_sk23");
