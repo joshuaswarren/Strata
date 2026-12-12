@@ -169,6 +169,47 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
     // this aliases the generic <stem>.spv like the prefill copy does.
     lib_moe_m1 = build(kMoe, (int)(sizeof(kMoe) / sizeof(kMoe[0])), common_src + moe_defs + "#define MOE_TB 1\n" + moe_src);
     if (lib_moe_m1 < 0) { err = "moe m1 GLSL: " + err; return false; }
+    // Codec-specialized copies of the situ pair. The generic kernel inlines all four
+    // codec decode bodies behind a runtime switch (sf4/mx8/gguf/sk); on RADV GFX1201 the
+    // unused bodies raise the register ceiling (pinning sf4 only measured -16% kernel ms,
+    // +10.4% decode tps; sf4+sk +5.7% tps, decode-id fingerprint identical). Variant 0
+    // (INK_MOE_S4SK) keeps sf4 + sk; variant 1 (INK_MOE_SKONLY) keeps sk only. A layer is
+    // eligible when its codec mask carries no mx8 (16) / gguf (20) bit, resp. no sf4 (15)
+    // either; the runner matches layers at dispatch via layer_gu_mask/layer_dn_mask, so a
+    // model that mixes mx8/gguf layers with sf4+sk layers still specializes the latter.
+    // STRATA_VK_NO_S4SK=1 keeps the generic pipelines on the same binary for A/B; builds
+    // without runtime shaderc leave the lib at -1 and dispatch falls back to the generic
+    // kernel, which stays byte-identical.
+    if (mod &&
+        (!std::getenv("STRATA_VK_NO_S4SK") ||
+         std::getenv("STRATA_VK_NO_S4SK")[0] != 49)) {
+        const auto* eds = mod->experts.data();
+        const int npl = mod->man.c.n_phys, nex = mod->man.c.n_experts;
+        const uint32_t kNoSk = (1u << 15) | (1u << 16) | (1u << 20), kS4Sk = (1u << 16) | (1u << 20);
+        bool need_sk = false, need_s4 = false;
+        for (int il = 0; il < npl; ++il) {
+            uint32_t gm = 0, dm = 0;
+            for (int e = 0; e < nex; ++e) {
+                const auto& x = eds[il * nex + e];
+                if (x.gu_code < 32) gm |= (1u << x.gu_code);
+                if (x.dn_code < 32) dm |= (1u << x.dn_code);
+            }
+            for (uint32_t m : {gm, dm}) {
+                if (!m) continue;
+                if (!(m & kNoSk)) need_sk = true;
+                else if (!(m & kS4Sk)) need_s4 = true;
+            }
+        }
+        static const char* kVarDef[2] = { "#define INK_MOE_S4SK 1\n", "#define INK_MOE_SKONLY 1\n" };
+        const bool need[2] = { need_s4 || need_sk, need_sk };
+        for (int vi = 0; vi < 2; ++vi) {
+            if (!need[vi]) continue;
+            lib_moe_var_m1[vi] = build(kMoe, (int)(sizeof(kMoe) / sizeof(kMoe[0])),
+                                       common_src + moe_defs + kVarDef[vi] + "#define MOE_TB 1\n" + moe_src);
+            if (lib_moe_var_m1[vi] < 0)
+                fprintf(stderr, "[ink_vk] moe codec-variant %d GLSL: %s\n", vi, err.c_str());
+        }
+    }
     // Cooperative-matrix MoE tiles (GL_KHR_cooperative_matrix): the Metal
     // simdgroup-matrix mm kernels' vk port (sf4/mx8/sk; GGUF stays situ). The extensions
     // must precede the prelude's declarations, so they are spliced in right

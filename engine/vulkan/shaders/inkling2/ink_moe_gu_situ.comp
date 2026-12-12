@@ -33,6 +33,14 @@ void main() {
             pid[i] = p; tk[i] = p >> 3;
             ag[i] = 0.0; au[i] = 0.0;
         }
+#ifdef INK_MOE_SKONLY
+        sk_w13(c, body, r, int(gu_code), tk, mm, int(lane), ag, au);
+#elif defined(INK_MOE_S4SK)
+        if (gu_code == 15u)
+            sf4_w13(c, body, r, tk, mm, int(lane), ag, au);
+        else
+            sk_w13(c, body, r, int(gu_code), tk, mm, int(lane), ag, au);
+#else
         if (gu_code == 15u)
             sf4_w13(c, body, r, tk, mm, int(lane), ag, au);
         else if (gu_code == 16u)
@@ -41,6 +49,7 @@ void main() {
             gguf_w13(c, body, r, tk, mm, int(lane), ag, au);
         else
             sk_w13(c, body, r, int(gu_code), tk, mm, int(lane), ag, au);
+#endif
         for (int i = 0; i < MOE_TB; ++i) {
             if (i >= mm) break;
             const float g = simd_sum(ag[i]);
