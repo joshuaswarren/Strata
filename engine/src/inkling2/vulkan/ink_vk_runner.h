@@ -2480,16 +2480,17 @@ struct InkVulkanRunner {
                     }
                 }
                 // Cooperative-matrix tiled kernels (gen port: sf4/mx8/sk; GGUF stays situ).
-                // Metal's M>=48 path. Opt-in: perf-neutral vs the TB16 situ pair on RADV
-                // GFX1201 (measured 464 vs 473 ppts @512), kept for vendors where coopmat
-                // wins. STRATA_VK_MOE_MM=1 turns both sides on; STRATA_VK_MOE_MM_SEL=1|2|3
-                // selects gu|dn|both.
+                // Metal's M>=48 path. Default on Borealis: SQ-10 prefill 124 -> 284 ppts
+                // (+129%) on Apple M5 Pro (G17S B1), ids bit-exact. Perf-neutral vs the TB16
+                // situ pair on RADV GFX1201 (measured 464 vs 473 ppts @512), off elsewhere.
+                // STRATA_VK_MOE_MM=1/0 forces on/off; STRATA_VK_MOE_MM_SEL=1|2|3 selects gu|dn|both.
                 const uint32_t mm_supp = 0x1817Cu;  // bits {2,3,4,5,6,8,15,16}
-                static const int mm_sel = [] {
+                static const int mm_sel = [this] {
                     const char* e = std::getenv("STRATA_VK_MOE_MM_SEL");
                     const char* e0 = std::getenv("STRATA_VK_MOE_MM");
                     if (e) return std::atoi(e);
-                    return (e0 && e0[0] == '1') ? 3 : 0;
+                    if (e0) return (e0[0] == '1') ? 3 : 0;
+                    return is_borealis ? 3 : 0;
                 }();
                 const bool use_mm_gu = (mm_sel & 1) && cx->has_cooperative_matrix() && lib_moe_mm >= 0 && M >= 48 &&
                                        ((layer_gu_mask[ip] | layer_dn_mask[ip]) & ~mm_supp) == 0;
