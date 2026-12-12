@@ -2623,13 +2623,16 @@ struct InkVulkanRunner {
                                        ((layer_gu_mask[ip] | layer_dn_mask[ip]) & ~mm_supp) == 0;
                 const bool use_mm_dn = (mm_sel & 2) && mm_ok && lib_moe_mm >= 0 && M >= mm_min_m &&
                                        ((layer_gu_mask[ip] | layer_dn_mask[ip]) & ~mm_supp) == 0;
-                // Fused gu+situ+dn single dispatch (opt-in): one workgroup per unique expert,
+                // Fused gu+situ+dn single dispatch: one workgroup per unique expert,
                 // acts stay in shared memory; dn phase limited to pure-sf4 layers.
-                static const bool moe_fused_env = [] {
-                    const char* e = std::getenv("STRATA_VK_MOE_FUSED");
+                // Default ON on NVIDIA (5060 Ti decode +3~6%, bit-exact ids);
+                // STRATA_VK_NO_MOE_FUSED=1 is the kill switch. Untested on RADV/Intel/M1.
+                static const bool moe_fused_no = [] {
+                    const char* e = std::getenv("STRATA_VK_NO_MOE_FUSED");
                     return e && e[0] == '1';
                 }();
-                const bool moe_fused_m1 = moe_fused_env && M == 1 && lib_moe_m1 >= 0 &&
+                const bool moe_fused_m1 = !moe_fused_no && is_nvidia && M == 1 &&
+                                          lib_moe_m1 >= 0 &&
                                           layer_dn_mask[ip] == (1u << 15);
                 if (use_mm_gu) {
                     {

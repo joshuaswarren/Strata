@@ -82615,14 +82615,14 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_VK_MOE_FUSED",
+   "name": "STRATA_VK_NO_MOE_FUSED",
    "backends": [
     "vulkan"
    ],
    "reads": [
     {
      "file": "engine/src/inkling2/vulkan/ink_vk_runner.h",
-     "line": 2626,
+     "line": 2628,
      "backend": "vulkan",
      "fn": "getenv"
     }
@@ -82641,9 +82641,9 @@
    "since": null,
    "last_commit": "",
    "last_date": "2026-12-12",
-   "status": "opt-in",
+   "status": "opt-out",
    "owner": "w9D",
-   "note": "opt-in: fuse MoE gu+situ+dn into one dispatch per layer for M==1 decode on pure-sf4 dn layers; acts stay in shared memory, bit-exact ordered math, reduce8 unchanged",
+   "note": "kill switch for the default-on fused MoE gu+situ+dn dispatch (M==1 decode, pure-sf4 dn layers): one workgroup per expert, acts in shared memory, bit-exact on NVIDIA 5060 Ti (+3~6%); OFF on non-NVIDIA backends",
    "retire_after": "",
    "retired_in": ""
   }
