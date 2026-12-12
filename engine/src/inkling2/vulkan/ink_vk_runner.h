@@ -116,7 +116,7 @@ struct InkVulkanRunner {
     InkVulkanVision vis;
 
     int lib_codecs = -1, lib_ops = -1, lib_dspark = -1, lib_vis = -1, lib_mpp = -1, lib_dflash2 = -1, lib_moe = -1,
-        lib_moe_pf = -1, lib_moe_m1 = -1, lib_q8vec = -1, lib_moe_mm = -1;
+        lib_moe_pf = -1, lib_moe_m1 = -1, lib_q8vec = -1, lib_moe_mm = -1, lib_wmma = -1;
     M5MaxCfg m5;
     InkVulkanDFlash2 df2;
     bool use_dflash2 = false;
@@ -162,6 +162,10 @@ struct InkVulkanRunner {
     vk::Pipeline p_unemb_argmax_q8, p_unemb_argmax_bf16, p_unemb_argmax_sk6, p_argmax_part;
     vk::Pipeline p_unemb_argmax_m_q8, p_unemb_argmax_m_bf16, p_unemb_argmax_m_sk6, p_argmax_part_m;
     vk::Pipeline p_moe_plan, p_moe_gu, p_moe_dn, p_moe_gu_sk23, p_moe_dn_sk23, p_moe_red8;
+    vk::Pipeline p_lin_q8_wmma;
+    vk::Pipeline p_wmma_f2h;
+    vk::Buffer b_xf16;
+    bool use_q8_wmma = false;
     // Prefill build of the generic pair (MOE_TB 8, 16 on GFX1201), for M >= kMoePfMinM. Bound on Apple GPUs (+6.9%
     // prefill, M1 Max), RADV GFX1201 (+14% prefill, RX 9070) and NVIDIA (+11% prefill, RTX 5060 Ti); elsewhere these
     // alias the 4-token pipelines.
@@ -399,6 +403,18 @@ struct InkVulkanRunner {
         p_moe_dn_sk5    = cx->pipeline(lib_codecs, "ink_moe_dn_sk5");
         p_moe_gu_mm_gen = lib_moe_mm >= 0 ? cx->pipeline(lib_moe_mm, "ink_moe_gu_mm_gen") : vk::Pipeline{};
         p_moe_dn_mm_gen = lib_moe_mm >= 0 ? cx->pipeline(lib_moe_mm, "ink_moe_dn_mm_gen") : vk::Pipeline{};
+
+        // Cooperative-matrix trunk GEMM (VK_KHR_cooperative_matrix, opt-in
+        // via STRATA_VK_WMMA): gated on the driver feature + lib build.
+        use_q8_wmma = cx->has_cooperative_matrix() && lib_wmma >= 0 &&
+                      !std::getenv("STRATA_VK_NOQ8WMMA");
+        if (use_q8_wmma)
+            p_lin_q8_wmma = cx->pipeline(lib_wmma, "ink_linear_q8row_wmma");
+        if (use_q8_wmma) {
+            p_wmma_f2h = cx->pipeline(lib_wmma, "ink_wmma_f32_to_f16");
+            // xf16 scratch: max_batch x 4608 f16 (covers every Q8ROW K here; larger K falls back to mv).
+            b_xf16 = cx->alloc_device((size_t)max_batch * 4608 * sizeof(uint16_t));
+        }
         p_moe_red8      = cx->pipeline(lib_codecs, "ink_moe_reduce8");
 
         // Detect homogeneous layers & per-layer codec bitmasks for zero-spill concurrent dispatch!
@@ -1242,6 +1258,27 @@ struct InkVulkanRunner {
                 d.p = &p_lin_q8_mv;
                 d.grid[0] = (uint32_t)((N + 15) / 16);
                 d.tg[0] = 256;
+            } else if (use_q8_wmma && (N & 15) == 0 && (K & 15) == 0 &&
+                       (M & 15) == 0 && K <= 4608) {
+                // WMMA tile path (RDNA4 16x16x16): x -> xf16 first (the B
+                // operand must come from device memory on this driver), then
+                // one subgroup per workgroup computes a 16x16 N x M tile.
+                {
+                    vk::Dispatch dc;
+                    dc.barrier = true;
+                    dc.p = &p_wmma_f2h;
+                    dc.grid[0] = (uint32_t)((M * K + 255) / 256);
+                    dc.tg[0] = 256;
+                    dc.args = {x_arg, vk::Arg::B(b_xf16, 0), vk::Arg::V(M * K)};
+                    ds.push_back(std::move(dc));
+                }
+                d.p = &p_lin_q8_wmma;
+                d.grid[0] = (uint32_t)((N + 15) / 16);
+                d.grid[1] = (uint32_t)((M + 15) / 16);
+                d.tg[0] = 32;
+                d.args = {w_arg, vk::Arg::B(b_xf16, 0), y_arg, vk::Arg::V(N), vk::Arg::V(K), vk::Arg::V(M)};
+                ds.push_back(std::move(d));
+                return;
             } else {
                 d.p = &p_lin_q8_mv;
                 d.grid[0] = (uint32_t)((N + 15) / 16);

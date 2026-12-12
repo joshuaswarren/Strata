@@ -81521,6 +81521,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_VK_NOQ8WMMA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/vulkan/ink_vk_runner.h",
+     "line": 410,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d7b718201f",
+   "first_date": "2026-12-12",
+   "since": null,
+   "last_commit": "d7b718201f",
+   "last_date": "2026-12-12",
+   "status": "rollback",
+   "owner": "engine/vulkan",
+   "note": "Kill-switch for the STRATA_VK_WMMA q8row WMMA path; falls back to the q8row mv kernel.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_VK_NO_SEC4U32",
    "backends": [
     "vulkan"
@@ -81583,6 +81616,39 @@
    "status": "research",
    "owner": "engine/vulkan",
    "note": "[auto] force Vulkan overlap on/off; unset = on where measured faster (NVIDIA, RADV)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_VK_WMMA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/vulkan/ink_vk_backend.cpp",
+     "line": 190,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d7b718201f",
+   "first_date": "2026-12-12",
+   "since": null,
+   "last_commit": "d7b718201f",
+   "last_date": "2026-12-12",
+   "status": "opt-in",
+   "owner": "engine/vulkan",
+   "note": "RDNA4 WMMA trunk GEMM for Q8ROW linears (ink_linear_q8row_wmma); +6.7% prefill on RX 9070, see PR #47.",
    "retire_after": "",
    "retired_in": ""
   },
