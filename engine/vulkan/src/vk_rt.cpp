@@ -91,6 +91,7 @@ struct Context::Impl {
     VkPhysicalDeviceProperties props{};
     VkPhysicalDeviceMemoryProperties mem_props{};
     VkDriverId driver_id = (VkDriverId)0;
+    std::string driver_name;
     std::vector<VkDeviceSize> heap_budget;  // VK_EXT_memory_budget (or heap size)
     std::vector<VkDeviceSize> heap_used;    // our live allocations per heap
     std::vector<VkDeviceSize> heap_reserve; // placement headroom kept off the heap
@@ -323,6 +324,7 @@ Context::Context() : impl_(new Impl) {
         dp2.pNext = &drv;
         vkGetPhysicalDeviceProperties2(i.phys, &dp2);
         i.driver_id = drv.driverID;
+        i.driver_name = drv.driverName ? drv.driverName : "";
         const char* robust = std::getenv("STRATA_VK_ROBUST");
         const bool off = robust && robust[0] ? robust[0] == '0'
                                              : std::strstr(drv.driverName, "Borealis") != nullptr;
@@ -467,6 +469,7 @@ Context::~Context() {
 
 std::string Context::device_name() const { return impl_->props.deviceName; }
 int Context::driver_id() const { return (int)impl_->driver_id; }
+std::string Context::driver_name() const { return impl_->driver_name; }
 static_assert(Context::kDriverIntelMesa == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA,
               "vk_rt.h kDriverIntelMesa drifted from the SDK enum");
 static_assert(Context::kDriverMesaRadv == VK_DRIVER_ID_MESA_RADV,
