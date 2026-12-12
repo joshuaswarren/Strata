@@ -109,11 +109,22 @@ test('headless CDP visual browser opens staged HTML, snapshots @eN refs, glides 
 </body>
 </html>`;
 
-    const opened = await executeVisualBrowserTool(manager, {
-      sessionId: 's_test_vb',
-      name: 'browser_open',
-      args: { html: sampleHtml, title: 'Counter Page' },
-    });
+    let opened;
+    try {
+      opened = await executeVisualBrowserTool(manager, {
+        sessionId: 's_test_vb',
+        name: 'browser_open',
+        args: { html: sampleHtml, title: 'Counter Page' },
+      });
+    } catch (err) {
+      /* a browser that launches but never commits its first navigation (a macOS runner's Chrome once sat out two starts)
+       * is the same "no usable browser" as a missing one: it says the host cannot run the test, not that the page path broke */
+      if (err?.unresponsiveBrowser) {
+        t.skip(`the installed browser launched but never answered a navigation (${String(err?.message ?? err).split('\n')[0].slice(0, 160)})`);
+        return;
+      }
+      throw err;
+    }
     assert.match(opened.text, /@e1 button "Run Action"/);
     assert.ok(events.some(e => e.active === true && e.frame?.startsWith('data:image/jpeg;base64,')));
 

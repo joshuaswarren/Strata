@@ -81455,6 +81455,138 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_VK_MOE_MM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/vulkan/ink_vk_runner.h",
+     "line": 2487,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "engine/vulkan",
+   "note": "[auto] enable MoE matmul path (both sides); see STRATA_VK_MOE_MM_SEL",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_VK_MOE_MM_SEL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/vulkan/ink_vk_runner.h",
+     "line": 2486,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "engine/vulkan",
+   "note": "[auto] select MoE matmul variant 1|2|3; STRATA_VK_MOE_MM=1 turns both on",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_VK_NO_SEC4U32",
+   "backends": [
+    "vulkan"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/vulkan/ink_vk_backend.cpp",
+     "line": 144,
+     "backend": "vulkan",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-11",
+   "status": "rollback",
+   "owner": "w7T",
+   "note": "kill switch: byte loads for the MoE sec4 weight stream instead of the u32 view (PR #46)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_VK_OVERLAP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/vulkan/ink_vk_runner.h",
+     "line": 2962,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "engine/vulkan",
+   "note": "[auto] force Vulkan overlap on/off; unset = on where measured faster (NVIDIA, RADV)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_VNNI_TIER",
    "backends": [
     "cpu"

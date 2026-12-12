@@ -5,6 +5,7 @@
 #endif
 #include <cassert>
 #include <cstdio>
+#include <initializer_list>
 
 using strata::Sm120Sku;
 using strata::nv8211_rule;
@@ -31,7 +32,9 @@ int main() {
     // HIP never
     assert(!nv8211_rule(true, 120, M, "1", "1", "1", "1"));
     // STRATA_NV8211=1: every card; =0: none
-    for (int cc : {60, 75, 80, 86, 89, 120, 121}) assert(nv8211_rule(false, cc, cc == 120 ? U : X, "1", nullptr, nullptr, nullptr));
+    for (int cc : {60, 75, 80, 86, 89, 120, 121}) {
+        assert(nv8211_rule(false, cc, cc == 120 ? U : X, "1", nullptr, nullptr, nullptr));
+    }
     assert(!nv8211_rule(false, 120, M, "0", "1", "1", "1"));
     // the architecture switch: =1 on, =0 wins over STRATA_NV8211=1
     assert(nv8211_rule(false, 86, X, nullptr, "1", nullptr, nullptr));

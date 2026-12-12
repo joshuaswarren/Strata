@@ -413,7 +413,7 @@ export function createVisualBrowserManager({
     if (sess.steps.length > 24) sess.steps.shift();
   }
 
-  async function spawnCdpSession(sess) {
+  async function spawnCdpSession(sess, { freshTarget = false } = {}) {
     const found = findBrowserImpl();
     if (!found.found || !found.path) {
       throw new Error('No Chrome, Microsoft Edge, or Chromium browser was found on this computer.');
@@ -446,7 +446,7 @@ export function createVisualBrowserManager({
     const browserWsUrl = await new Promise((resolvePromise, rejectPromise) => {
       let stderr = '', settled = false;
       const finish = (fn, value) => { if (settled) return; settled = true; clearTimeout(timer); clearInterval(poll); proc.stderr.off('data', onData); fn(value); };
-      const timer = setTimeout(() => finish(rejectPromise, new Error(`${found.name} did not open its DevTools port in time.`)), 15_000);
+      const timer = setTimeout(() => finish(rejectPromise, new Error(`${found.name} did not open its DevTools port in time.`)), 30_000);
       const onData = chunk => {
         stderr += chunk.toString('utf8');
         const m = stderr.match(/DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/[^\r\n]+)/i);
@@ -465,7 +465,8 @@ export function createVisualBrowserManager({
 
     const cdpOrigin = new URL(browserWsUrl).origin.replace(/^ws:/i, 'http:');
     let pageWsUrl = null;
-    for (let attempt = 0; attempt < 20; attempt++) {
+    /* freshTarget: after a relaunch the page Chrome made from the command line can be the wedged part; open our own */
+    for (let attempt = 0; !freshTarget && attempt < 20; attempt++) {
       try {
         const res = await fetch(`${cdpOrigin}/json/list`, { signal: AbortSignal.timeout(2500) });
         if (res.ok) {
@@ -637,15 +638,28 @@ export function createVisualBrowserManager({
 
   async function navigate(sess, url) {
     const first = !sess.navigated;
-    try {
-      await sess.cdp.send('Page.navigate', { url }, first ? FIRST_NAVIGATE_TIMEOUT_MS : 20_000);
-      sess.navigated = true;
-    } catch (err) {
-      const said = String(sess.browserLog || '').split(/\r?\n/).map(x => x.trim()).filter(x => x && !/DevTools listening/i.test(x)).slice(-4).join(' | ').slice(-400);
-      if (said && /timed out/i.test(String(err?.message))) err.message += ` The browser said: ${said}`;
-      throw err;
+    for (let attempt = 0; attempt < (first ? 2 : 1); attempt++) {
+      try {
+        await sess.cdp.send('Page.navigate', { url }, first && attempt === 0 ? FIRST_NAVIGATE_TIMEOUT_MS : 30_000);
+        sess.navigated = true;
+        return;
+      } catch (err) {
+        /* a browser still settling after first launch (an updater pass, first-run work) can sit out a navigation:
+         * start a fresh browser once and try again */
+        if (!(attempt === 0 && first && /timed out/i.test(String(err?.message)))) {
+          const said = String(sess.browserLog || '').split(/\r?\n/).map(x => x.trim()).filter(x => x && !/DevTools listening/i.test(x)).slice(-4).join(' | ').slice(-400);
+          if (said && /timed out/i.test(String(err?.message))) err.message += ` The browser said: ${said}`;
+          /* a fresh browser that still cannot commit its first navigation is not usable at all on this host */
+          if (first && /timed out/i.test(String(err?.message))) err.unresponsiveBrowser = true;
+          throw err;
+        }
+        try { sess.proc && sess.proc.kill(); } catch {}
+        sess.screencastActive = false;
+        await spawnCdpSession(sess, { freshTarget: true });
+      }
     }
   }
+
 
   async function waitForLoad(sess, timeoutMs = 8000) {
     const start = Date.now();

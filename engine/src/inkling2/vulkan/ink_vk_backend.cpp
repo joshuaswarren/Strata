@@ -129,8 +129,24 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
     lib_q8vec = build(kQ8Vec, 1, common_src + "\n#define INK_Q8ROW_VEC 1\n");
     if (lib_q8vec < 0) { err = "q8vec GLSL: " + err; return false; }
     // Bit-arithmetic E2M1 decode on NVIDIA only (ink_moe_common.glsl, INK_E2M1_BITS).
-    const std::string moe_defs =
+    std::string moe_defs =
         cx->device_name().find("NVIDIA") != std::string::npos ? "\n#define INK_E2M1_BITS 1\n" : "\n";
+    // u32 view of the sec4 weight stream (INK_SEC4_U32): 1 load per weight word instead of 4 byte
+    // loads + shifts. Safe only when every expert's body_off AND dn_off is 4-aligned (the loader
+    // 64-aligns body_off by construction; dn_off is artifact metadata). Default-on only where the
+    // path was measured faster (ANV +15.9% decode on Arc Pro B60; RADV +1.6% on RX 9070, fork
+    // PR #37); every other driver keeps the byte path. STRATA_VK_NO_SEC4U32=1 forces the byte
+    // path on the same binary for A/B.
+    const int sec4_did = cx->driver_id();
+    const bool sec4_measured = sec4_did == vk::Context::kDriverIntelMesa ||
+                               sec4_did == vk::Context::kDriverMesaRadv;
+    bool sec4_u32 = mod && sec4_measured &&
+                    (!std::getenv("STRATA_VK_NO_SEC4U32") ||
+                     std::getenv("STRATA_VK_NO_SEC4U32")[0] != '1');
+    if (sec4_u32)
+        for (const auto& ed : mod->experts)
+            if ((ed.body_off & 3ull) || (ed.dn_off & 3u)) { sec4_u32 = false; break; }
+    if (sec4_u32) moe_defs += "#define INK_SEC4_U32 1\n";
     lib_moe = build(kMoe, (int)(sizeof(kMoe) / sizeof(kMoe[0])), common_src + moe_defs + moe_src);
     if (lib_moe < 0) { err = "moe GLSL: " + err; return false; }
     // Prefill copy of the same pair with more tokens per weight pass (ink_moe_common.glsl, MOE_TB). Builds without

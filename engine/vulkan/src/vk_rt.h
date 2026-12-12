@@ -168,6 +168,12 @@ public:
     Context& operator=(const Context&) = delete;
 
     std::string device_name() const;
+    int driver_id() const;          // VK_KHR_driver_properties driverID as int (0 if unknown)
+
+    // Driver IDs as ints, resolved against the Vulkan SDK enum at compile
+    // time in vk_rt.cpp so callers never include vulkan.h.
+    static const int kDriverIntelMesa = 6;  // VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA
+    static const int kDriverMesaRadv = 3;   // VK_DRIVER_ID_MESA_RADV
     // VK_KHR_cooperative_matrix + supported types, queried at Context() time.
     // Phase 3's prefill GEMM (the mpp_mm equivalent) keys off this.
     bool has_cooperative_matrix() const;
