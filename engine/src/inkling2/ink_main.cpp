@@ -156,6 +156,10 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
         fprintf(stderr, "init: %s\n", err.c_str());
         return 1;
     }
+    // The backend reports whether a drafter actually runs (serve does the same check): --draft auto/on only asks.
+    // Without this gate a drafter-less build took the spec loop and ran every decode step with capture_taps,
+    // which closes the M == 1 fast path (~9% slower on RADV, RX 9070 measure).
+    const bool dsp = use_dspark && backend->dspark_ready();
     const int eff_ctx = (backend->effective_max_ctx() > 0) ? backend->effective_max_ctx() : bo.max_ctx;
     if (prompt_len >= eff_ctx) {
         fprintf(stderr, "[bench] clamping prompt_len %d -> %d to fit effective max_ctx=%d\n", prompt_len, std::max(1, eff_ctx - 1), eff_ctx);
@@ -220,7 +224,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
     for (int p0 = 0; p0 < prompt_len; p0 += chunk_run) {
         int len = std::min(chunk_run, prompt_len - p0);
         batch.clear();
-        batch.capture_taps = use_dspark;
+        batch.capture_taps = dsp;
         for (int s = 0; s < P; ++s) {
             for (int k = 0; k < len; ++k) {
                 bool is_last = (p0 + k == prompt_len - 1);
@@ -249,7 +253,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
     int ids_n = 0;
     auto fp_tok = [&](int32_t t) { ids_fp = (ids_fp ^ static_cast<uint32_t>(t)) * 1099511628211ull; ++ids_n; };
     int total_gen = 0;
-    if (use_dspark && P == 1) {
+    if (dsp && P == 1) {
         int cur_pos = prompt_len;
         while (total_gen < gen_len && cur_pos < eff_ctx) {
             const int rem = std::min(gen_len - total_gen, eff_ctx - cur_pos);
@@ -278,7 +282,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
             next_tok[0] = best;
             ++total_gen;
         }
-    } else if (use_dspark && P >= 2 && backend->supports_batched_dspark()) {
+    } else if (dsp && P >= 2 && backend->supports_batched_dspark()) {
         // One multi-user drafting hook for every RTX 50 card (ink_backend.h): C2..C64 batched speculative decode, then the tail one token at a time.
         std::vector<int32_t> slot_pos(P, prompt_len), slot_gen(P, 0);
         while (true) {
@@ -314,7 +318,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
                 continue;
             }
             batch.clear();
-            batch.capture_taps = use_dspark;
+            batch.capture_taps = dsp;
             for (int bi = 0; bi < B; ++bi) batch.push(b_slots[bi], slot_pos[b_slots[bi]], next_tok[b_slots[bi]], true);
             if (!backend->forward_batch(batch, logits.data(), nullptr, err)) { fprintf(stderr, "bench decode err: %s\n", err.c_str()); return 1; }
             for (int bi = 0; bi < B; ++bi) {
@@ -358,7 +362,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
         CandRows cand;
         for (int step = 0; step < gen_len; ++step) {
             batch.clear();
-            batch.capture_taps = use_dspark;
+            batch.capture_taps = dsp;
             for (int s = 0; s < P; ++s) batch.push(s, prompt_len + step, next_tok[s], true);
             if (bench_cand) {
                 if (!backend->forward_batch_cand(batch, cand, err)) {

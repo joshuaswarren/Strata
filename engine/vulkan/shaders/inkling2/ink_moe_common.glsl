@@ -9,8 +9,16 @@ layout(set=0, binding=0) readonly buffer Sec4B { uint8_t d[]; } sec4[64];
 // u32 view of the same binding (B2/B2v precedent): INK_SEC4_U32 turns each weight word into one
 // u32 load instead of 4 byte loads + shifts/ors. Same bytes, same little-endian value - bit-exact.
 layout(set=0, binding=0) readonly buffer Sec4UB { uint u[]; } sec4u[64];
+// INK_SEC4_UNIFORM: the chunk index is workgroup-uniform (uexp[WorkGroupID.y]),
+// so plain dynamic-uniform indexing is legal and avoids the bindless
+// descriptor-indexing path nonuniformEXT forces on some drivers (ANV).
+#ifdef INK_SEC4_UNIFORM
+#define S4C(c) sec4[c]
+#define S4U(c) sec4u[c]
+#else
 #define S4C(c) sec4[nonuniformEXT(c)]
 #define S4U(c) sec4u[nonuniformEXT(c)]
+#endif
 // buffer(2): x_in for gu_situ, topk_w for moe_dn - same float SSBO slot.
 // Kernels refer to it via #define (x_in / topk_w) set in each .comp.
 layout(set=0, binding=2) readonly buffer B2 { float xb2[]; };

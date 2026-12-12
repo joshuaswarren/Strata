@@ -471,15 +471,23 @@ struct InkVulkanRunner {
         p_moe_dn_sk4    = cx->pipeline(lib_codecs, "ink_moe_dn_sk4");
         p_moe_gu_sk5    = cx->pipeline(lib_codecs, "ink_moe_gu_sk5");
         p_moe_dn_sk5    = cx->pipeline(lib_codecs, "ink_moe_dn_sk5");
-        p_moe_gu_mm_gen = lib_moe_mm >= 0 ? cx->pipeline(lib_moe_mm, "ink_moe_gu_mm_gen") : vk::Pipeline{};
-        p_moe_dn_mm_gen = lib_moe_mm >= 0 ? cx->pipeline(lib_moe_mm, "ink_moe_dn_mm_gen") : vk::Pipeline{};
+        // Three tile classes: 16x16x16 (_gen), 8x8x8 Apple (_mm8_gen),
+        // 8x16x16 Intel ANV (_mm_m8 - self-contained .comp + checked-in .spv).
+        const char* gu_stem = cx->has_cooperative_matrix16() ? "ink_moe_gu_mm_gen"
+                            : cx->has_cooperative_matrix8()   ? "ink_moe_gu_mm8_gen"
+                            : "ink_moe_gu_mm_m8";
+        const char* dn_stem = cx->has_cooperative_matrix16() ? "ink_moe_dn_mm_gen"
+                            : cx->has_cooperative_matrix8()   ? "ink_moe_dn_mm8_gen"
+                            : "ink_moe_dn_mm_m8";
+        p_moe_gu_mm_gen = lib_moe_mm >= 0 ? cx->pipeline(lib_moe_mm, gu_stem) : vk::Pipeline{};
+        p_moe_dn_mm_gen = lib_moe_mm >= 0 ? cx->pipeline(lib_moe_mm, dn_stem) : vk::Pipeline{};
 
         // Cooperative-matrix trunk GEMM (VK_KHR_cooperative_matrix, opt-in
         // via STRATA_VK_WMMA): gated on the driver feature + lib build.
-        use_q8_wmma = cx->has_cooperative_matrix() && lib_wmma >= 0 &&
+        use_q8_wmma = (cx->has_cooperative_matrix16() || cx->has_cooperative_matrix8()) && lib_wmma >= 0 &&
                       !std::getenv("STRATA_VK_NOQ8WMMA");
         if (use_q8_wmma)
-            p_lin_q8_wmma = cx->pipeline(lib_wmma, "ink_linear_q8row_wmma");
+            p_lin_q8_wmma = cx->pipeline(lib_wmma, cx->has_cooperative_matrix16() ? "ink_linear_q8row_wmma" : "ink_linear_q8row_wmma8");
         if (use_q8_wmma) {
             p_wmma_f2h = cx->pipeline(lib_wmma, "ink_wmma_f32_to_f16");
             // xf16 scratch: max_batch x 4608 f16 (covers every Q8ROW K here; larger K falls back to mv).
@@ -2583,17 +2591,31 @@ struct InkVulkanRunner {
                 // (+129%) on Apple M5 Pro (G17S B1), ids bit-exact. Perf-neutral vs the TB16
                 // situ pair on RADV GFX1201 (measured 464 vs 473 ppts @512), off elsewhere.
                 // STRATA_VK_MOE_MM=1/0 forces on/off; STRATA_VK_MOE_MM_SEL=1|2|3 selects gu|dn|both.
+                // STRATA_VK_MOE_MM_MIN_M overrides the M threshold. On Borealis the
+                // generic situ MoE pair intermittently device-losts (Asahi VM
+                // timeout, VkResult -4) at M >= 4; the coopmat pair is bit-exact
+                // (same decode fingerprint as situ at M=2 and M=4) and stable
+                // through at least parallel=12, so it takes over at M >= 4 there.
+                // Elsewhere the situ path is healthy below Metal's M>=48 crossover.
                 const uint32_t mm_supp = 0x1817Cu;  // bits {2,3,4,5,6,8,15,16}
                 static const int mm_sel = [this] {
                     const char* e = std::getenv("STRATA_VK_MOE_MM_SEL");
                     const char* e0 = std::getenv("STRATA_VK_MOE_MM");
                     if (e) return std::atoi(e);
                     if (e0) return (e0[0] == '1') ? 3 : 0;
-                    return is_borealis ? 3 : 0;
+                    // IntelMesa opt-in: M8 tile variant is KLD-parity verified on B60
+                    // (+20% prefill, decode bit-exact). M16 stays elsewhere.
+                    return (is_borealis || cx->driver_id() == vk::Context::kDriverIntelMesa) ? 3 : 0;
                 }();
-                const bool use_mm_gu = (mm_sel & 1) && cx->has_cooperative_matrix() && lib_moe_mm >= 0 && M >= 48 &&
+                static const int mm_min_m = [this] {
+                    const char* e = std::getenv("STRATA_VK_MOE_MM_MIN_M");
+                    return (e && std::atoi(e) > 0) ? std::atoi(e) : (is_borealis ? 4 : 48);
+                }();
+                const bool mm_ok = cx->has_cooperative_matrix16() || cx->has_cooperative_matrix8() ||
+                                   cx->has_cooperative_matrix8x16();
+                const bool use_mm_gu = (mm_sel & 1) && mm_ok && lib_moe_mm >= 0 && M >= mm_min_m &&
                                        ((layer_gu_mask[ip] | layer_dn_mask[ip]) & ~mm_supp) == 0;
-                const bool use_mm_dn = (mm_sel & 2) && cx->has_cooperative_matrix() && lib_moe_mm >= 0 && M >= 48 &&
+                const bool use_mm_dn = (mm_sel & 2) && mm_ok && lib_moe_mm >= 0 && M >= mm_min_m &&
                                        ((layer_gu_mask[ip] | layer_dn_mask[ip]) & ~mm_supp) == 0;
                 if (use_mm_gu) {
                     {

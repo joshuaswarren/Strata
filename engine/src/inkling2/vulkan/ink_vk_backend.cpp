@@ -131,23 +131,30 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
     if (lib_q8vec < 0) { err = "q8vec GLSL: " + err; return false; }
     // Bit-arithmetic E2M1 decode (ink_moe_common.glsl, INK_E2M1_BITS): avoids the dynamically
     // indexed kE2M1 local array. Default-on where measured faster (NVIDIA; RADV GFX1201 +4.2%
-    // decode on RX 9070, moe_dn -3.7% dispatch GPU time, decode-id fingerprint identical).
+    // decode on RX 9070, moe_dn -3.7% dispatch GPU time, decode-id fingerprint identical;
+    // IntelMesa on Arc Pro B60 +5.3% decode / +7.5% prefill, fingerprint identical).
     // STRATA_VK_E2M1_BITS=1 forces bit decode on other drivers, =0 forces the table back on.
     const char* e2m1_env = std::getenv("STRATA_VK_E2M1_BITS");
     const bool e2m1_bits = e2m1_env && e2m1_env[0] != 0
         ? e2m1_env[0] == '1'
         : (cx->device_name().find("NVIDIA") != std::string::npos ||
-           cx->driver_id() == vk::Context::kDriverMesaRadv);
+           cx->driver_id() == vk::Context::kDriverMesaRadv ||
+           cx->driver_id() == vk::Context::kDriverIntelMesa);
     std::string moe_defs = e2m1_bits ? "\n#define INK_E2M1_BITS 1\n" : "\n";
     // u32 view of the sec4 weight stream (INK_SEC4_U32): 1 load per weight word instead of 4 byte
     // loads + shifts. Safe only when every expert's body_off AND dn_off is 4-aligned (the loader
     // 64-aligns body_off by construction; dn_off is artifact metadata). Default-on only where the
     // path was measured faster (ANV +15.9% decode on Arc Pro B60; RADV +1.6% on RX 9070, fork
-    // PR #37); every other driver keeps the byte path. STRATA_VK_NO_SEC4U32=1 forces the byte
-    // path on the same binary for A/B.
+    // PR #37; NVIDIA proprietary +5.0% decode on RTX 5060 Ti, ink_moe_gu_situ -5.0% dispatch GPU
+    // time, decode-id fingerprint identical); every other driver keeps the byte path.
+    // STRATA_VK_NO_SEC4U32=1 forces the byte path on the same binary for A/B;
+    // STRATA_VK_SEC4U32=1 opts in on unmeasured drivers.
     const int sec4_did = cx->driver_id();
+    const char* sec4u32_env = std::getenv("STRATA_VK_SEC4U32");
     const bool sec4_measured = sec4_did == vk::Context::kDriverIntelMesa ||
-                               sec4_did == vk::Context::kDriverMesaRadv;
+                               sec4_did == vk::Context::kDriverMesaRadv ||
+                               sec4_did == vk::Context::kDriverNvidiaProprietary ||
+                               (sec4u32_env && sec4u32_env[0] == 49);
     bool sec4_u32 = mod && sec4_measured &&
                     (!std::getenv("STRATA_VK_NO_SEC4U32") ||
                      std::getenv("STRATA_VK_NO_SEC4U32")[0] != '1');
@@ -155,6 +162,15 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
         for (const auto& ed : mod->experts)
             if ((ed.body_off & 3ull) || (ed.dn_off & 3u)) { sec4_u32 = false; break; }
     if (sec4_u32) moe_defs += "#define INK_SEC4_U32 1\n";
+    // INK_SEC4_UNIFORM (IntelMesa): the sec4 chunk index is workgroup-uniform in the
+    // situ pair (uexp[WorkGroupID.y]), so dynamic-uniform indexing is legal and
+    // skips the bindless descriptor path nonuniformEXT forces. Bit-exact (same
+    // bytes read). kMoe situ libs only; the mm libs keep nonuniformEXT pending
+    // their own measurement.
+    const char* no_uni = std::getenv("STRATA_VK_NO_SEC4_UNI");
+    const bool anv_uni = cx->driver_id() == vk::Context::kDriverIntelMesa &&
+                         !(no_uni && no_uni[0] == '1');
+    if (anv_uni) moe_defs += "#define INK_SEC4_UNIFORM 1\n";
     lib_moe = build(kMoe, (int)(sizeof(kMoe) / sizeof(kMoe[0])), common_src + moe_defs + moe_src);
     if (lib_moe < 0) { err = "moe GLSL: " + err; return false; }
     // Prefill copy of the same pair with more tokens per weight pass (ink_moe_common.glsl, MOE_TB). Builds without
@@ -182,7 +198,8 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
     // without runtime shaderc leave the lib at -1 and dispatch falls back to the generic
     // kernel, which stays byte-identical.
     // Default-on only where measured faster: RADV GFX1201 +8.6% decode (RX 9070),
-    // Intel ANV +1.2% (Arc B60, stacked on #55). NVIDIA regresses hard (-65% decode
+    // Intel ANV +1.2% (Arc B60, stacked on #55), Borealis +4.1% (Apple M2 Max
+    // G14C B1, bitwise-identical logits). NVIDIA regresses hard (-65% decode
     // on RTX 5060 Ti, w7Z cross-test of bb41b091) so it stays generic there.
     // STRATA_VK_S4SK=1 opts in on unmeasured drivers; STRATA_VK_NO_S4SK=1 keeps the
     // generic pipelines on the same binary for A/B and wins over the opt-in.
@@ -192,7 +209,8 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
         (s4sk_env && s4sk_env[0] != 0
             ? s4sk_env[0] == 49
             : (cx->driver_id() == vk::Context::kDriverMesaRadv ||
-               cx->driver_id() == vk::Context::kDriverIntelMesa));
+               cx->driver_id() == vk::Context::kDriverIntelMesa ||
+               cx->driver_name().find("Borealis") != std::string::npos));
     if (mod && s4sk_on) {
         const auto* eds = mod->experts.data();
         const int npl = mod->man.c.n_phys, nex = mod->man.c.n_experts;
@@ -248,16 +266,30 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
     // must precede the prelude's declarations, so they are spliced in right
     // after #version. Optional: toolchains without the extension leave the
     // lib at -1 and the runner keeps the situ path.
-    {
-        static const char* kMoeMm[] = { "ink_moe_gu_mm_gen", "ink_moe_dn_mm_gen" };
+    if (cx->has_cooperative_matrix16() || cx->has_cooperative_matrix8() || cx->has_cooperative_matrix8x16()) {
+        // Three tile classes: 16x16x16 (NVIDIA/RADV), 8x8x8 (Apple G14C), and
+        // 8x16x16 (Intel ANV on Xe2/BMG - an unadvertised M16 request silently
+        // mis-lowers there, KLD 0.6185 vs CPU fp32 on B60). The _m8 stems are
+        // self-contained .comp + checked-in .spv so no-shaderc builds work too.
+        static const char* kMoeMm[]    = { "ink_moe_gu_mm_gen",  "ink_moe_dn_mm_gen"  };
+        static const char* kMoeMm8[]   = { "ink_moe_gu_mm8_gen", "ink_moe_dn_mm8_gen" };
+        static const char* kMoeMm8x16[] = { "ink_moe_gu_mm_m8",  "ink_moe_dn_mm_m8"  };
+        const char* const* mm_names = cx->has_cooperative_matrix16() ? kMoeMm
+                                    : cx->has_cooperative_matrix8()   ? kMoeMm8
+                                    : kMoeMm8x16;
         std::string mm_src = common_src;
         const size_t vp = mm_src.find('\n');
         if (vp != std::string::npos)
             mm_src.insert(vp + 1,
                           "#extension GL_KHR_cooperative_matrix : require\n"
                           "#extension GL_KHR_memory_scope_semantics : require\n");
-        lib_moe_mm = build(kMoeMm, (int)(sizeof(kMoeMm) / sizeof(kMoeMm[0])),
-                           mm_src + moe_defs + moe_src);
+        std::string mm_defs = moe_defs;
+        if (anv_uni) {
+            const std::string u = "#define INK_SEC4_UNIFORM 1\n";
+            const size_t up = mm_defs.find(u);
+            if (up != std::string::npos) mm_defs.erase(up, u.size());
+        }
+        lib_moe_mm = build(mm_names, 2, mm_src + mm_defs + moe_src);
         if (lib_moe_mm < 0) fprintf(stderr, "[ink_vk] moe mm GLSL: %s\n", err.c_str());
     }
 
@@ -269,9 +301,12 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
     // tried and miscomputes under RADV multi-subgroup workgroups; dropped.)
     lib_wmma = -1;
     const bool wmma_borealis = cx->driver_name().find("Borealis") != std::string::npos;
-    if (cx->has_cooperative_matrix() && (std::getenv("STRATA_VK_WMMA") || wmma_borealis)) {
+    if (cx->has_cooperative_matrix16() && (std::getenv("STRATA_VK_WMMA") || wmma_borealis)) {
         static const char* kWmma[] = { "ink_linear_q8row_wmma", "ink_wmma_f32_to_f16" };
         lib_wmma = build(kWmma, (int)(sizeof(kWmma) / sizeof(kWmma[0])), common_src);
+    } else if (cx->has_cooperative_matrix8() && std::getenv("STRATA_VK_WMMA")) {
+        static const char* kWmma8[] = { "ink_linear_q8row_wmma8", "ink_wmma_f32_to_f16" };
+        lib_wmma = build(kWmma8, (int)(sizeof(kWmma8) / sizeof(kWmma8[0])), common_src);
         if (lib_wmma < 0) fprintf(stderr, "[ink_vk] wmma GLSL: %s\n", err.c_str());
     }
     // DSpark greedy draft set (optional - runner gates on lib_dspark >= 0).

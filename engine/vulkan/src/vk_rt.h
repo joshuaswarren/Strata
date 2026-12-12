@@ -175,9 +175,13 @@ public:
     // time in vk_rt.cpp so callers never include vulkan.h.
     static const int kDriverIntelMesa = 6;  // VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA
     static const int kDriverMesaRadv = 3;   // VK_DRIVER_ID_MESA_RADV
+    static const int kDriverNvidiaProprietary = 4;  // VK_DRIVER_ID_NVIDIA_PROPRIETARY
     // VK_KHR_cooperative_matrix + supported types, queried at Context() time.
     // Phase 3's prefill GEMM (the mpp_mm equivalent) keys off this.
     bool has_cooperative_matrix() const;
+    bool has_cooperative_matrix16() const;
+    bool has_cooperative_matrix8() const;
+    bool has_cooperative_matrix8x16() const;  // 8x16x16 f16->f32 (Intel ANV max)
     int gpu_core_count() const;                  // shading units where reported (0 if unknown)
     uint64_t physical_memory_bytes() const;      // host RAM (sysconf), the UMA pool on Apple Silicon
     uint64_t recommended_working_set() const;    // device memory heap size
