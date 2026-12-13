@@ -2637,8 +2637,10 @@ struct InkVulkanRunner {
                 // Fused gu+situ+dn single dispatch: one workgroup per unique expert,
                 // acts stay in shared memory. dn phase covers every codec the generic
                 // pair does (sf4/mx8/sk; gguf stays the matching zero stub).
-                // Default ON on NVIDIA for M<=8 (5060 Ti: +0.5~2% bit-exact; M=32
-                // regresses -5.5% vs the generic pair as the 8*M workgroup cap bites).
+                // Default OFF (opt-in via STRATA_VK_MOE_FUSED_MAX_M=N): measured
+                // -52%..-6% vs the generic pair at M=1..32 on a 46-SM RTX 5060 Ti —
+                // one workgroup per expert underfills the GPU, and the saved
+                // activation roundtrip never repays the lost parallelism.
                 // STRATA_VK_NO_MOE_FUSED=1 is the kill switch. Untested on RADV/Intel/M1.
                 static const bool moe_fused_no = [] {
                     const char* e = std::getenv("STRATA_VK_NO_MOE_FUSED");
@@ -2646,7 +2648,7 @@ struct InkVulkanRunner {
                 }();
                 static const int moe_fused_max_m = [] {
                     const char* e = std::getenv("STRATA_VK_MOE_FUSED_MAX_M");
-                    return (e && std::atoi(e) > 0) ? std::atoi(e) : 8;
+                    return (e && std::atoi(e) > 0) ? std::atoi(e) : 0;
                 }();
                 const bool moe_fused_m1 = !moe_fused_no && is_nvidia && M <= moe_fused_max_m &&
                                           (M == 1 ? lib_moe_m1 >= 0 : lib_moe >= 0);
