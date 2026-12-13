@@ -81516,7 +81516,7 @@
    "last_date": "",
    "status": "research",
    "owner": "engine/vulkan",
-   "note": "[auto] force MoE coopmat matmul pair on/off; unset = on where measured faster (Borealis); see STRATA_VK_MOE_MM_SEL",
+   "note": "[auto] force MoE coopmat matmul pair on/off; unset = on where measured faster (Borealis, NVIDIA prefill-only via mm_min_m=48); mm rounds operands to f16 so output is not bit-identical to the generic pair — verified id-identical at parallel 1, deterministic divergence seen at parallel 8 prompt 128 on RTX 5060 Ti; set 0 for the exact pre-#77 numeric path; see STRATA_VK_MOE_MM_SEL",
    "retire_after": "",
    "retired_in": ""
   },

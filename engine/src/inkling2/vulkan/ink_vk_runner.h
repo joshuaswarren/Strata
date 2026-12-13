@@ -2623,6 +2623,13 @@ struct InkVulkanRunner {
                     // prefill on RTX 5060 Ti (SQ-10, M=512 chunks) but -55..-68%
                     // at decode M<=32, so the default mm_min_m=48 keeps decode on
                     // the generic pair (decode M>=48 would still regress).
+                    // Numerics caveat: the mm kernels round activations and decoded
+                    // weights to f16 for the coopmat tiles, so output is NOT bit-
+                    // identical to the generic pair. Verified id-identical on every
+                    // --parallel 1 shape tried (M=128/256/512), but p8/pf128 batched
+                    // prefill produced a deterministic fingerprint divergence vs the
+                    // generic pair (5060 Ti). STRATA_VK_MOE_MM=0 restores the exact
+                    // pre-#77 numeric path.
                     return (is_borealis || is_radv_gfx1201 || is_nvidia ||
                             cx->driver_id() == vk::Context::kDriverIntelMesa) ? 3 : 0;
                 }();
