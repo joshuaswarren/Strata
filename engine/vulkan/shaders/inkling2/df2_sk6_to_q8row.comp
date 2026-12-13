@@ -1,0 +1,43 @@
+// df2_sk6_to_q8row.comp - S6_K unembed [V, K] -> Q8_ROW split (int8 + f32 scale).
+// S6_K row = nsb 198-byte superblocks of 256 cols: [f16 dyn][4 u8 grp scales]
+// [128 lo-nibble bytes][64 hi-2bit bytes]; v = (code - 31.5) * (f16 * g/255).
+// grid (V, 1, 1), 256 threads.
+// Port of ink_metal_dflash2.metal:df2_sk6_to_q8row.
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer W { uint8_t w[]; };
+layout(set=0, binding=1) writeonly buffer DQ { int8_t dst_q[]; };
+layout(set=0, binding=2) writeonly buffer DS { float dst_sc[]; };
+layout(push_constant) uniform PC { int V; int K; } pc;
+
+float df2_sk6_val(uint blk, int j) {
+    const uint d16 = uint(w[blk]) | (uint(w[blk + 1u]) << 8);
+    const float eff = unpackFloat2x16(d16).x * (float(w[blk + 2u + uint(j >> 6)]) * (1.0 / 255.0));
+    const uint pl = blk + 6u;
+    const uint lo = (uint(w[pl + uint(j >> 1)]) >> uint((j & 1) * 4)) & 15u;
+    const uint ph = pl + 128u;
+    const uint hi = (uint(w[ph + uint(j >> 2)]) >> uint((j & 3) * 2)) & 3u;
+    return (float(int(lo | (hi << 4))) - 31.5) * eff;
+}
+
+void main() {
+    const uint r = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    if (int(r) >= pc.V) return;
+    const uint rowb = uint(pc.K >> 8) * 198u;
+    const uint rp = r * rowb;
+    float mx = 0.0;
+    for (int col = int(tid); col < pc.K; col += 256) {
+        const int sbi = col >> 8, j = col & 255;
+        mx = max(mx, abs(df2_sk6_val(rp + uint(sbi) * 198u, j)));
+    }
+    const float gmx = df2_tg_max256(mx, tid);
+    const float sc = (gmx > 0.0) ? (gmx / 127.0) : 1.0;
+    const float inv = (gmx > 0.0) ? (127.0 / gmx) : 0.0;
+    if (tid == 0u) dst_sc[r] = sc;
+    for (int col = int(tid); col < pc.K; col += 256) {
+        const int sbi = col >> 8, j = col & 255;
+        const float v = df2_sk6_val(rp + uint(sbi) * 198u, j);
+        dst_q[r * uint(pc.K) + uint(col)] =
+            int8_t(clamp(int(roundEven(v * inv)), -127, 127));
+    }
+}

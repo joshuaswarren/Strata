@@ -1,0 +1,22 @@
+// df2_copy_q8row_unembed.comp - repack target unembed_w (Q8_ROW layout: [V_pad
+// f32 scales][V_pad x K int8 codes]) into split dst_q/dst_sc for V rows. The
+// packed source is bound twice: scales view at byte offset 0 (b0) and codes
+// view at byte offset V_pad*4 (b1) - Arg::B(W, off) gives each its own binding.
+// grid (V, 1, 1), 256 threads.
+// Port of ink_metal_dflash2.metal:df2_copy_q8row_unembed.
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer WSc { float w_sc[]; };
+layout(set=0, binding=1) readonly buffer WQ  { uint8_t w_q[]; };
+layout(set=0, binding=2) writeonly buffer DQ { int8_t dst_q[]; };
+layout(set=0, binding=3) writeonly buffer DS { float dst_sc[]; };
+layout(push_constant) uniform PC { int V; int K; } pc;
+
+void main() {
+    const uint r = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    if (int(r) >= pc.V) return;
+    if (tid == 0u) dst_sc[r] = w_sc[r];
+    const uint base = r * uint(pc.K);
+    for (int k = int(tid); k < pc.K; k += 256)
+        dst_q[base + uint(k)] = int8_t(w_q[base + uint(k)]);
+}
