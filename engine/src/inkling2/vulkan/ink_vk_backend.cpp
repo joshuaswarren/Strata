@@ -640,15 +640,17 @@ public:
         runner_.snapshot_slot(slot, ck.sconv);
         ck.swa_k.resize((size_t)c.n_visits);
         ck.swa_v.resize((size_t)c.n_visits);
+        std::vector<vk::Context::Transfer> ck_rd;
         for (int v = 0; v < c.n_visits; ++v) {
             if (!c.is_swa[c.phys_for_visit(v)]) { ck.swa_k[v].clear(); ck.swa_v[v].clear(); continue; }
             const size_t stride = (size_t)runner_.visit_kv_stride[v];
             const size_t nb = std::min<size_t>((size_t)seq_len, stride) * row * eb;
             ck.swa_k[v].resize(nb);
             ck.swa_v[v].resize(nb);
-            std::memcpy(ck.swa_k[v].data(), runner_.kv_k[v].as<uint8_t>() + (size_t)slot * stride * row * eb, nb);
-            std::memcpy(ck.swa_v[v].data(), runner_.kv_v[v].as<uint8_t>() + (size_t)slot * stride * row * eb, nb);
+            ck_rd.push_back(vk::Context::read(runner_.kv_k[v], (size_t)slot * stride * row * eb, ck.swa_k[v].data(), nb));
+            ck_rd.push_back(vk::Context::read(runner_.kv_v[v], (size_t)slot * stride * row * eb, ck.swa_v[v].data(), nb));
         }
+        if (!ck_rd.empty()) runner_.cx->transfer(ck_rd);
         for (int l = 0; l < 3; ++l) { ck.dsp_k[l].clear(); ck.dsp_v[l].clear(); }
         ck.frnn.clear();
         if (runner_.use_dflash2) {
@@ -681,11 +683,16 @@ public:
         const size_t row = (size_t)c.n_kv * (size_t)c.head_dim;
         const size_t eb = runner_.kv_is_fp8 ? 1ul : 2ul;
         runner_.restore_slot(slot, ck.sconv);
-        for (int v = 0; v < c.n_visits; ++v) {
-            if (ck.swa_k[v].empty()) continue;
-            const size_t stride = (size_t)runner_.visit_kv_stride[v];
-            std::memcpy(runner_.kv_k[v].as<uint8_t>() + (size_t)slot * stride * row * eb, ck.swa_k[v].data(), ck.swa_k[v].size());
-            std::memcpy(runner_.kv_v[v].as<uint8_t>() + (size_t)slot * stride * row * eb, ck.swa_v[v].data(), ck.swa_v[v].size());
+        {
+            std::vector<vk::Context::Transfer> ck_wr;
+            for (int v = 0; v < c.n_visits; ++v) {
+                if (ck.swa_k[v].empty()) continue;
+                const size_t stride = (size_t)runner_.visit_kv_stride[v];
+                const size_t off = (size_t)slot * stride * row * eb;
+                ck_wr.push_back(vk::Context::write(runner_.kv_k[v], off, ck.swa_k[v].data(), ck.swa_k[v].size()));
+                ck_wr.push_back(vk::Context::write(runner_.kv_v[v], off, ck.swa_v[v].data(), ck.swa_v[v].size()));
+            }
+            if (!ck_wr.empty()) runner_.cx->transfer(ck_wr);
         }
         if (runner_.use_dflash2) {
             runner_.df2.restore_slot_ring(slot, ck.df2_ring);
