@@ -81488,6 +81488,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_VK_MOE_FUSED_MAX_M",
+   "backends": [
+    "vulkan"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/vulkan/ink_vk_runner.h",
+     "line": 2642,
+     "backend": "vulkan",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "8",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-13",
+   "since": "",
+   "last_commit": "",
+   "last_date": "2026-12-13",
+   "status": "research",
+   "owner": "w9D",
+   "note": "[auto] fused gu+situ+dn upper M bound for experiments; default 8 (M>8 falls back to the generic gu/dn pair)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_VK_MOE_MM",
    "backends": [
     "cuda-hip"

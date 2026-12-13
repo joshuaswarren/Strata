@@ -2641,7 +2641,11 @@ struct InkVulkanRunner {
                     const char* e = std::getenv("STRATA_VK_NO_MOE_FUSED");
                     return e && e[0] == '1';
                 }();
-                const bool moe_fused_m1 = !moe_fused_no && is_nvidia && M <= 8 &&
+                static const int moe_fused_max_m = [] {
+                    const char* e = std::getenv("STRATA_VK_MOE_FUSED_MAX_M");
+                    return (e && std::atoi(e) > 0) ? std::atoi(e) : 8;
+                }();
+                const bool moe_fused_m1 = !moe_fused_no && is_nvidia && M <= moe_fused_max_m &&
                                           (M == 1 ? lib_moe_m1 >= 0 : lib_moe >= 0) &&
                                           layer_dn_mask[ip] == (1u << 15);
                 if (use_mm_gu) {
