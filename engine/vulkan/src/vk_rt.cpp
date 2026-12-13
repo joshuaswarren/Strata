@@ -95,6 +95,7 @@ struct Context::Impl {
     std::vector<VkDeviceSize> heap_budget;  // VK_EXT_memory_budget (or heap size)
     std::vector<VkDeviceSize> heap_used;    // our live allocations per heap
     std::vector<VkDeviceSize> heap_reserve; // placement headroom kept off the heap
+    std::vector<VkDeviceSize> heap_usage_base; // VK_EXT_memory_budget heapUsage at init (driver/external consumers)
                                             // (RADV reports DEVICE_LOCAL heap size
                                             // above physically usable VRAM; the
                                             // runner reserves KV + scratch so the
@@ -436,9 +437,12 @@ Context::Context() : impl_(new Impl) {
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
         mp2.pNext = &bp;
         vkGetPhysicalDeviceMemoryProperties2(i.phys, &mp2);
-        for (uint32_t h = 0; h < i.mem_props.memoryHeapCount; ++h)
+        i.heap_usage_base.assign(i.mem_props.memoryHeapCount, 0);
+        for (uint32_t h = 0; h < i.mem_props.memoryHeapCount; ++h) {
             if (bp.heapBudget[h] && bp.heapBudget[h] < i.heap_budget[h])
                 i.heap_budget[h] = bp.heapBudget[h];
+            i.heap_usage_base[h] = bp.heapUsage[h];
+        }
     }
 #endif
     // Kernels use fixed 32-lane groups (sg32_* xor trees, LocalInvocationIndex
@@ -566,7 +570,8 @@ uint64_t Context::vram_free() const {
         if (!(f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) || (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) continue;
         const uint32_t h = i.mem_props.memoryTypes[t].heapIndex;
         const uint64_t b = (h < i.heap_budget.size() && i.heap_budget[h]) ? i.heap_budget[h] : i.mem_props.memoryHeaps[h].size;
-        const uint64_t u = (h < i.heap_used.size()) ? i.heap_used[h] : 0;
+        const uint64_t u = ((h < i.heap_used.size()) ? i.heap_used[h] : 0) +
+                           ((h < i.heap_usage_base.size()) ? i.heap_usage_base[h] : 0);
         const uint64_t r = (h < i.heap_reserve.size()) ? i.heap_reserve[h] : 0;
         if (b > u + r) best = std::max(best, b - u - r);
     }
@@ -583,7 +588,8 @@ static uint32_t pick_mem_type(auto& i, uint32_t type_bits, VkDeviceSize need) {
         VkDeviceSize b = (h < i.heap_budget.size() && i.heap_budget[h])
                              ? i.heap_budget[h]
                              : i.mem_props.memoryHeaps[h].size;
-        VkDeviceSize u = (h < i.heap_used.size()) ? i.heap_used[h] : 0;
+        VkDeviceSize u = ((h < i.heap_used.size()) ? i.heap_used[h] : 0) +
+                         ((h < i.heap_usage_base.size()) ? i.heap_usage_base[h] : 0);
         VkDeviceSize r = (h < i.heap_reserve.size()) ? i.heap_reserve[h] : 0;
         VkDeviceSize a = b > u ? b - u : 0;
         return a > r ? a - r : 0;
@@ -618,7 +624,8 @@ static uint32_t pick_dl_mem_type(auto& i, uint32_t type_bits, VkDeviceSize need)
         VkDeviceSize b = (h < i.heap_budget.size() && i.heap_budget[h])
                              ? i.heap_budget[h]
                              : i.mem_props.memoryHeaps[h].size;
-        VkDeviceSize u = (h < i.heap_used.size()) ? i.heap_used[h] : 0;
+        VkDeviceSize u = ((h < i.heap_used.size()) ? i.heap_used[h] : 0) +
+                         ((h < i.heap_usage_base.size()) ? i.heap_usage_base[h] : 0);
         VkDeviceSize r = (h < i.heap_reserve.size()) ? i.heap_reserve[h] : 0;
         VkDeviceSize a = b > u ? b - u : 0;
         a = a > r ? a - r : 0;

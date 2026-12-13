@@ -629,110 +629,6 @@ struct InkVulkanRunner {
 
         // Allocate KV caches & ShortConv state pools (WorkingSet-aware auto-ctx sizing for 16/24/32 GB Mac M1/M2/M3/M4!)
         const auto& c = mod->man.c;
-        auto compute_swa_ring = [&](int ctx, int batch) {
-            const int win = c.swa_win;
-            int ring = win + std::max(batch, 64);
-            if (const char* ev = std::getenv("STRATA_INK_SWA_RING")) {
-                const int v = std::atoi(ev);
-                if (v >= win) ring = v;
-            }
-            ring = ((ring + 63) / 64) * 64;
-            if (ring > ctx) ring = ctx;
-            return std::max(ring, std::min(win, ctx));
-        };
-        swa_ring = compute_swa_ring(max_ctx, max_batch);
-        {
-            // SWA KV (40 visits) + ShortConv + workspaces + compact DSpark SWA layers (0 & 2)
-            const size_t swa_kv_b = 40ul * (size_t)max_slots * (size_t)swa_ring * c.n_kv * c.head_dim * 4ul;
-            const size_t sc_b = (size_t)c.n_visits * (size_t)max_slots * 3ul * (2ul * c.n_kv * c.head_dim + 2ul * c.hidden) * 4ul;
-            const size_t ws_b = 512ull << 20;
-            const size_t per_pos_glob = (8ul + (use_dspark ? 1ul : 0ul)) * (size_t)max_slots * c.n_kv * c.head_dim * 4ul;
-            const uint64_t ws_lim = cx->recommended_working_set();
-            const uint64_t cur_alloc = cx->allocated();
-            const uint64_t vram_free = cx->device_name().find("NVIDIA") != std::string::npos ? cx->vram_free() : 0;
-            if (vram_free) {
-                // NVIDIA discrete GPU: the KV must fit the VRAM left after the weights. recommended_working_set() is the
-                // largest heap, which is host RAM on such cards, and the host-mirror fallback is refused once the model is
-                // loaded, so the default 128K context aborted on a 16 GB RTX 5060 Ti. RADV spills to the mirror instead.
-                const uint64_t later = (uint64_t)swa_kv_b + sc_b + ws_b;
-                const int fit_ctx = vram_free > later
-                    ? (int)std::min<uint64_t>((uint64_t)max_ctx, ((vram_free - later) / per_pos_glob) & ~63ull) : 0;
-                if (fit_ctx < max_ctx) {
-                    const int clamped = std::max(1024, fit_ctx);
-                    fprintf(stderr, "[ink_vk] VRAM-aware auto-ctx: %d -> %d (VRAM free=%.2f GiB)\n",
-                            max_ctx, clamped, vram_free / 1073741824.0);
-                    max_ctx = clamped;
-                }
-            } else if (ws_lim > (4ull << 30)) {
-                const uint64_t os_headroom = (ws_lim <= (14ull << 30)) ? (1024ull << 20) : (1536ull << 20);
-                const uint64_t fixed_need = cur_alloc + swa_kv_b + sc_b + ws_b + os_headroom;
-                if (ws_lim > fixed_need && per_pos_glob > 0) {
-                    const int fit_ctx = (int)std::min<uint64_t>((uint64_t)max_ctx, ((ws_lim - fixed_need) / per_pos_glob) & ~63ull);
-                    if (fit_ctx < max_ctx) {
-                        const int clamped = std::max(1024, fit_ctx);
-                        fprintf(stderr, "[ink_vk] WorkingSet-aware auto-ctx: %d -> %d (alloc=%.2f GiB / workSet=%.2f GiB)\n",
-                                max_ctx, clamped, cur_alloc / 1073741824.0, ws_lim / 1073741824.0);
-                        max_ctx = clamped;
-                    }
-                } else if (ws_lim <= fixed_need) {
-                    if (max_batch > 256) max_batch = 256;
-                    if (max_ctx > 4096) {
-                        fprintf(stderr, "[ink_vk] Tight Unified WorkingSet (alloc=%.2f GiB / workSet=%.2f GiB): clamping ctx %d -> 4096\n",
-                                cur_alloc / 1073741824.0, ws_lim / 1073741824.0, max_ctx);
-                        max_ctx = 4096;
-                    }
-                }
-            }
-        }
-        swa_ring = compute_swa_ring(max_ctx, max_batch);
-        swa_span_cap = (swa_ring > c.swa_win && swa_ring < max_ctx) ? (swa_ring - c.swa_win) : 0;
-        fprintf(stderr, "[ink_vk] SWA KV ring=%d (win=%d, chunk=%d, span_cap=%d)\n",
-                swa_ring, c.swa_win, max_batch, swa_span_cap);
-        kv_k.resize(c.n_visits);
-        kv_v.resize(c.n_visits);
-        visit_kv_stride.resize(c.n_visits);
-        sc_hist_k.resize(c.n_visits);
-        sc_hist_v.resize(c.n_visits);
-        sc_hist_attn.resize(c.n_visits);
-        sc_hist_mlp.resize(c.n_visits);
-        sc_ring_k.resize(c.n_visits);
-        sc_ring_v.resize(c.n_visits);
-        sc_ring_attn.resize(c.n_visits);
-        sc_ring_mlp.resize(c.n_visits);
-        tree_k.resize(c.n_visits);
-        tree_v.resize(c.n_visits);
-
-        size_t kv_bytes_tot = 0, sc_bytes_tot = 0;
-        const size_t kv_elem_bytes = kv_is_fp8 ? 1ul : sizeof(uint16_t);
-        for (int v = 0; v < c.n_visits; ++v) {
-            const int ip = c.phys_for_visit(v);
-            const int stride = c.is_swa[ip] ? swa_ring : max_ctx;
-            visit_kv_stride[v] = stride;
-            const size_t kvb = (size_t)max_slots * stride * c.n_kv * c.head_dim * kv_elem_bytes;
-            kv_k[v] = cx->alloc_device(kvb);
-            kv_v[v] = cx->alloc_device(kvb);
-            kv_bytes_tot += 2 * kvb;
-            const size_t tkvb = 32ul * c.n_kv * c.head_dim * sizeof(uint16_t);
-            tree_k[v] = cx->alloc_device(tkvb);
-            tree_v[v] = cx->alloc_device(tkvb);
-
-            const size_t sc_kv = (size_t)max_slots * 3 * (c.n_kv * c.head_dim) * sizeof(float);
-            const size_t sc_d  = (size_t)max_slots * 3 * c.hidden * sizeof(float);
-            sc_hist_k[v]    = cx->alloc_device(sc_kv);
-            sc_hist_v[v]    = cx->alloc_device(sc_kv);
-            sc_hist_attn[v] = cx->alloc_device(sc_d);
-            sc_hist_mlp[v]  = cx->alloc_device(sc_d);
-            sc_ring_k[v]    = cx->alloc_device(32ul * (c.n_kv * c.head_dim) * sizeof(float));
-            sc_ring_v[v]    = cx->alloc_device(32ul * (c.n_kv * c.head_dim) * sizeof(float));
-            sc_ring_attn[v] = cx->alloc_device(32ul * c.hidden * sizeof(float));
-            sc_ring_mlp[v]  = cx->alloc_device(32ul * c.hidden * sizeof(float));
-            sc_bytes_tot += 2 * sc_kv + 2 * sc_d;
-        }
-        // one slot's short-conv snapshot (snapshot_slot / restore_slot) stages through this
-        cx->reserve_transfer((size_t)c.n_visits * 6 * (c.n_kv * c.head_dim + c.hidden) * sizeof(float));
-        b_tree_parent   = cx->alloc(32 * sizeof(int32_t));
-        b_tree_anc_mask = cx->alloc(32 * sizeof(uint32_t));
-        b_tree_path     = cx->alloc(32 * sizeof(int32_t));
 
         // Workspace buffers
         const size_t D = (size_t)c.hidden;
@@ -819,6 +715,113 @@ struct InkVulkanRunner {
             b_top128_val      = al(64ul * 128ul * sizeof(float));
             b_top128_fin      = al(64ul);
         }
+
+
+        auto compute_swa_ring = [&](int ctx, int batch) {
+            const int win = c.swa_win;
+            int ring = win + std::max(batch, 64);
+            if (const char* ev = std::getenv("STRATA_INK_SWA_RING")) {
+                const int v = std::atoi(ev);
+                if (v >= win) ring = v;
+            }
+            ring = ((ring + 63) / 64) * 64;
+            if (ring > ctx) ring = ctx;
+            return std::max(ring, std::min(win, ctx));
+        };
+        swa_ring = compute_swa_ring(max_ctx, max_batch);
+        {
+            // SWA KV (40 visits) + ShortConv + workspaces + compact DSpark SWA layers (0 & 2)
+            const size_t swa_kv_b = 40ul * (size_t)max_slots * (size_t)swa_ring * c.n_kv * c.head_dim * 4ul;
+            const size_t sc_b = (size_t)c.n_visits * (size_t)max_slots * 3ul * (2ul * c.n_kv * c.head_dim + 2ul * c.hidden) * 4ul;
+            const size_t tail_b = 64ull << 20;  // workspace already allocated above; tail = tree/dspark/m5 leftovers
+            const size_t per_pos_glob = (8ul + (use_dspark ? 1ul : 0ul)) * (size_t)max_slots * c.n_kv * c.head_dim * 4ul;
+            const uint64_t ws_lim = cx->recommended_working_set();
+            const uint64_t cur_alloc = cx->allocated();
+            const uint64_t vram_free = cx->device_name().find("NVIDIA") != std::string::npos ? cx->vram_free() : 0;
+            if (vram_free) {
+                // NVIDIA discrete GPU: the KV must fit the VRAM left after the weights. recommended_working_set() is the
+                // largest heap, which is host RAM on such cards, and the host-mirror fallback is refused once the model is
+                // loaded, so the default 128K context aborted on a 16 GB RTX 5060 Ti. RADV spills to the mirror instead.
+                const uint64_t later = (uint64_t)swa_kv_b + sc_b + tail_b;
+                const int fit_ctx = vram_free > later
+                    ? (int)std::min<uint64_t>((uint64_t)max_ctx, ((vram_free - later) / per_pos_glob) & ~63ull) : 0;
+                if (fit_ctx < max_ctx) {
+                    const int clamped = std::max(1024, fit_ctx);
+                    fprintf(stderr, "[ink_vk] VRAM-aware auto-ctx: %d -> %d (VRAM free=%.2f GiB)\n",
+                            max_ctx, clamped, vram_free / 1073741824.0);
+                    max_ctx = clamped;
+                }
+            } else if (ws_lim > (4ull << 30)) {
+                const uint64_t os_headroom = (ws_lim <= (14ull << 30)) ? (1024ull << 20) : (1536ull << 20);
+                const uint64_t fixed_need = cur_alloc + swa_kv_b + sc_b + tail_b + os_headroom;
+                if (ws_lim > fixed_need && per_pos_glob > 0) {
+                    const int fit_ctx = (int)std::min<uint64_t>((uint64_t)max_ctx, ((ws_lim - fixed_need) / per_pos_glob) & ~63ull);
+                    if (fit_ctx < max_ctx) {
+                        const int clamped = std::max(1024, fit_ctx);
+                        fprintf(stderr, "[ink_vk] WorkingSet-aware auto-ctx: %d -> %d (alloc=%.2f GiB / workSet=%.2f GiB)\n",
+                                max_ctx, clamped, cur_alloc / 1073741824.0, ws_lim / 1073741824.0);
+                        max_ctx = clamped;
+                    }
+                } else if (ws_lim <= fixed_need) {
+                    if (max_batch > 256) max_batch = 256;
+                    if (max_ctx > 4096) {
+                        fprintf(stderr, "[ink_vk] Tight Unified WorkingSet (alloc=%.2f GiB / workSet=%.2f GiB): clamping ctx %d -> 4096\n",
+                                cur_alloc / 1073741824.0, ws_lim / 1073741824.0, max_ctx);
+                        max_ctx = 4096;
+                    }
+                }
+            }
+        }
+        swa_ring = compute_swa_ring(max_ctx, max_batch);
+        swa_span_cap = (swa_ring > c.swa_win && swa_ring < max_ctx) ? (swa_ring - c.swa_win) : 0;
+        fprintf(stderr, "[ink_vk] SWA KV ring=%d (win=%d, chunk=%d, span_cap=%d)\n",
+                swa_ring, c.swa_win, max_batch, swa_span_cap);
+        kv_k.resize(c.n_visits);
+        kv_v.resize(c.n_visits);
+        visit_kv_stride.resize(c.n_visits);
+        sc_hist_k.resize(c.n_visits);
+        sc_hist_v.resize(c.n_visits);
+        sc_hist_attn.resize(c.n_visits);
+        sc_hist_mlp.resize(c.n_visits);
+        sc_ring_k.resize(c.n_visits);
+        sc_ring_v.resize(c.n_visits);
+        sc_ring_attn.resize(c.n_visits);
+        sc_ring_mlp.resize(c.n_visits);
+        tree_k.resize(c.n_visits);
+        tree_v.resize(c.n_visits);
+
+        size_t kv_bytes_tot = 0, sc_bytes_tot = 0;
+        const size_t kv_elem_bytes = kv_is_fp8 ? 1ul : sizeof(uint16_t);
+        for (int v = 0; v < c.n_visits; ++v) {
+            const int ip = c.phys_for_visit(v);
+            const int stride = c.is_swa[ip] ? swa_ring : max_ctx;
+            visit_kv_stride[v] = stride;
+            const size_t kvb = (size_t)max_slots * stride * c.n_kv * c.head_dim * kv_elem_bytes;
+            kv_k[v] = cx->alloc_device(kvb);
+            kv_v[v] = cx->alloc_device(kvb);
+            kv_bytes_tot += 2 * kvb;
+            const size_t tkvb = 32ul * c.n_kv * c.head_dim * sizeof(uint16_t);
+            tree_k[v] = cx->alloc_device(tkvb);
+            tree_v[v] = cx->alloc_device(tkvb);
+
+            const size_t sc_kv = (size_t)max_slots * 3 * (c.n_kv * c.head_dim) * sizeof(float);
+            const size_t sc_d  = (size_t)max_slots * 3 * c.hidden * sizeof(float);
+            sc_hist_k[v]    = cx->alloc_device(sc_kv);
+            sc_hist_v[v]    = cx->alloc_device(sc_kv);
+            sc_hist_attn[v] = cx->alloc_device(sc_d);
+            sc_hist_mlp[v]  = cx->alloc_device(sc_d);
+            sc_ring_k[v]    = cx->alloc_device(32ul * (c.n_kv * c.head_dim) * sizeof(float));
+            sc_ring_v[v]    = cx->alloc_device(32ul * (c.n_kv * c.head_dim) * sizeof(float));
+            sc_ring_attn[v] = cx->alloc_device(32ul * c.hidden * sizeof(float));
+            sc_ring_mlp[v]  = cx->alloc_device(32ul * c.hidden * sizeof(float));
+            sc_bytes_tot += 2 * sc_kv + 2 * sc_d;
+        }
+        // one slot's short-conv snapshot (snapshot_slot / restore_slot) stages through this
+        cx->reserve_transfer((size_t)c.n_visits * 6 * (c.n_kv * c.head_dim + c.hidden) * sizeof(float));
+        b_tree_parent   = cx->alloc(32 * sizeof(int32_t));
+        b_tree_anc_mask = cx->alloc(32 * sizeof(uint32_t));
+        b_tree_path     = cx->alloc(32 * sizeof(int32_t));
+
 
         if (use_dspark) {
             const size_t dtkv = 32ul * c.n_kv * c.head_dim * sizeof(uint16_t);
