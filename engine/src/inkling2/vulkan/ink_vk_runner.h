@@ -283,7 +283,7 @@ struct InkVulkanRunner {
     vk::Buffer b_q, b_k_raw, b_v_raw, b_k, b_v, b_r, b_kd_taps, b_vd_taps;
     vk::Buffer b_sinks, b_gate_attn, b_attn_out, b_attn_part_o, b_attn_part_ml, b_wo_raw, b_wo;
     vk::Buffer b_mlp_in, b_r_logits, b_topk_idx, b_topk_w;
-    vk::Buffer b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_meta, b_moe_tiles;
+    vk::Buffer b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_meta, b_moe_tiles, b_moe_blk4;
     vk::Buffer b_moe_h, b_moe_yp, b_moe_raw, b_moe_out;
     vk::Buffer b_h_out, b_h_norm, b_h_gather, b_logits, b_argmax;
     vk::Buffer b_taps4;                   // [4, max_batch, 2304] for DSpark taps [5, 23, 41, 48]
@@ -686,8 +686,9 @@ struct InkVulkanRunner {
         b_moe_uoff  = cx->alloc_device(c.n_experts * 4);
         b_moe_ucnt  = cx->alloc_device(c.n_experts * 4);
         b_moe_pairs = cx->alloc_device(MB * c.top_k * 4);
-        b_moe_meta  = cx->alloc_device(16 * 4);
+        b_moe_meta  = cx->alloc_device(20 * 4);
         b_moe_tiles = cx->alloc_device((MB * c.top_k / 32 + 256) * 8);
+        b_moe_blk4  = cx->alloc_device((MB * c.top_k / 4 + 256) * 8);
         b_moe_h     = cx->alloc_device(MB * c.top_k * c.inter * 4);
         b_moe_yp    = cx->alloc_device(MB * c.top_k * D * 4);
         b_moe_raw   = cx->alloc_device(MB * D * 4);
@@ -2595,7 +2596,8 @@ struct InkVulkanRunner {
                         d.p = &p_moe_plan; d.grid[0] = 1; d.tg[0] = 128;
                         d.args = {vk::Arg::B(b_topk_idx), vk::Arg::V(P),
                                   vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
-                                  vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_tiles)};
+                                  vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_tiles),
+                                  vk::Arg::B(b_moe_blk4)};
                         ds.push_back(std::move(d));
                     }
                 }
@@ -2683,13 +2685,19 @@ struct InkVulkanRunner {
                         // shared memory; topk_w moves to binding 10. reduce8 still runs below.
                         vk::Dispatch d;
                         d.p = M == 1 ? &p_moe_gudn_m1 : &p_moe_gudn;
-                        d.grid[0] = M == 1 ? 1 : (uint32_t)((M + 3) / 4);
-                        d.grid[1] = (uint32_t)std::min(8 * M, 128); d.tg[0] = 512;
+                        if (M == 1) {
+                            d.grid[0] = 1; d.grid[1] = (uint32_t)std::min(8, 128);
+                        } else {
+                            // Flat (expert,4-token) block table from ink_moe_plan:
+                            // no empty workgroups at any M (meta[14..16] dims).
+                            d.indirect = &b_moe_meta; d.ind_off = 14 * sizeof(uint32_t);
+                        }
+                        d.tg[0] = 512;
                         d.args = {vk::Arg::BArr(mod->sec4_piece_bufs.data(), (int)mod->sec4_piece_bufs.size(), 0),
                                   vk::Arg::B(mod->expert_dev_buf, ex_off), vk::Arg::B(b_mlp_in),
                                   vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
                                   vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h),
-                                  vk::Arg::B(b_moe_yp), vk::Arg::B(b_topk_w)};
+                                  vk::Arg::B(b_moe_yp), vk::Arg::B(b_topk_w), vk::Arg::B(b_moe_blk4)};
                         ds.push_back(std::move(d));
                     } else {
                         vk::Dispatch d;

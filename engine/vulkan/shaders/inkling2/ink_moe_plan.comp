@@ -7,11 +7,13 @@ layout(set=0, binding=4) writeonly buffer UCnt { int uc[]; };
 layout(set=0, binding=5) writeonly buffer PairL { int pl[]; };
 layout(set=0, binding=6) writeonly buffer Meta { uint mt[]; };
 layout(set=0, binding=7) writeonly buffer Tiles { uvec2 tl[]; };
+layout(set=0, binding=8) writeonly buffer Blk4 { uvec2 bk[]; };
 layout(push_constant) uniform PC { int P; } pc;
 
 shared int sg_u[4];
 shared int sg_p[4];
 shared int sg_t[4];
+shared int sg_b[4];
 
 void main() {
     const uint e = gl_LocalInvocationIndex;
@@ -21,14 +23,16 @@ void main() {
     for (int i = 0; i < pc.P; ++i) if (tk[i] == int(e)) ++c;
     const int has = c > 0 ? 1 : 0;
     const int nt = (c + 31) >> 5;
+    const int nb = (c + 3) >> 2;
     const int ex_u = int(sg32_excl(has));
     const int ex_p = int(sg32_excl(c));
     const int ex_t = int(sg32_excl(nt));
-    if (lane == 31) { sg_u[sg] = ex_u + has; sg_p[sg] = ex_p + c; sg_t[sg] = ex_t + nt; }
+    const int ex_b = int(sg32_excl(nb));
+    if (lane == 31) { sg_u[sg] = ex_u + has; sg_p[sg] = ex_p + c; sg_t[sg] = ex_t + nt; sg_b[sg] = ex_b + nb; }
     barrier();
-    int base_u = 0, base_p = 0, base_t = 0;
-    for (uint w = 0; w < sg; ++w) { base_u += sg_u[w]; base_p += sg_p[w]; base_t += sg_t[w]; }
-    const int pos_u = base_u + ex_u, pos_p = base_p + ex_p, pos_t = base_t + ex_t;
+    int base_u = 0, base_p = 0, base_t = 0, base_b = 0;
+    for (uint w = 0; w < sg; ++w) { base_u += sg_u[w]; base_p += sg_p[w]; base_t += sg_t[w]; base_b += sg_b[w]; }
+    const int pos_u = base_u + ex_u, pos_p = base_p + ex_p, pos_t = base_t + ex_t, pos_b = base_b + ex_b;
     if (has != 0) {
         ue[pos_u] = int(e); uo[pos_u] = pos_p; uc[pos_u] = c;
         int k = 0;
@@ -37,14 +41,18 @@ void main() {
             const int rem = min(32, c - ti * 32);
             tl[pos_t + ti] = uvec2((e << 16) | uint(rem), uint(pos_p + ti * 32));
         }
+        for (int bi = 0; bi < nb; ++bi)
+            bk[pos_b + bi] = uvec2((uint(pos_u) << 16) | uint(bi * 4), uint(pos_p + bi * 4));
     }
     if (e == 127) {
         const uint n_uniq = uint(base_u + ex_u + has);
         const uint n_tiles = uint(base_t + ex_t + nt);
+        const uint n_blk4 = uint(base_b + ex_b + nb);
         mt[0] = n_uniq; mt[1] = uint(pc.P);
         mt[2] = 144u; mt[3] = n_uniq; mt[4] = 1u;
         mt[5] = 72u;  mt[6] = n_uniq; mt[7] = 1u;
         mt[8] = 36u;  mt[9] = n_tiles; mt[10] = 1u;
         mt[11] = 36u; mt[12] = n_uniq; mt[13] = 1u;
+        mt[14] = n_blk4; mt[15] = 1u; mt[16] = 1u;
     }
 }

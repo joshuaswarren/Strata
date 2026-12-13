@@ -11,15 +11,25 @@ layout(set=0, binding=6) readonly buffer PairL { int pair_list[]; };
 layout(set=0, binding=7) readonly buffer Meta { uint meta[]; };
 layout(set=0, binding=9) writeonly buffer YP { float y_pairs[]; };
 layout(set=0, binding=10) readonly buffer TK { float topk_w_f[]; };
+layout(set=0, binding=11) readonly buffer Blk4 { uvec2 bk[]; };
 
 shared float s_act[1152 * MOE_TB];
 
 void main() {
+#if MOE_TB == 4
+    // Flat schedule: ink_moe_plan packs one (expert, 4-token) block per entry;
+    // dispatch size is meta[14], so no empty workgroups are launched.
+    const uvec2 blk = bk[gl_WorkGroupID.x];
+    const int yy = int(blk.x >> 16u);
+    const int t0 = int(blk.x & 0xffffu);
+    const int e = uexp[yy], off = uoff[yy], n = ucnt[yy];
+#else
     const int yy = int(gl_WorkGroupID.y);
     if (yy >= int(meta[0])) return;
     const int e = uexp[yy], off = uoff[yy], n = ucnt[yy];
     const int t0 = int(gl_WorkGroupID.x) * MOE_TB;
     if (t0 >= n) return;
+#endif
     const uint sg = (gl_LocalInvocationIndex >> 5u), lane = (gl_LocalInvocationIndex & 31u);
     const int nsg = int(gl_NumSubgroups);
 
