@@ -93,7 +93,7 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
         "ink_unembed_argmax_m_sk6", "ink_argmax_part_reduce_m",
     };
     // sec4-array MoE pair (needs ink_moe_common prelude).
-    static const char* kMoe[] = { "ink_moe_gu_situ", "ink_moe_dn" };
+    static const char* kMoe[] = { "ink_moe_gu_situ", "ink_moe_dn", "ink_moe_gudn" };
     static const char* kMoeM1[] = { "ink_moe_gu_situ", "ink_moe_dn", "ink_moe_gudn" };
     // DSpark greedy-draft set (tree/beam4/comb/top512 variants unported - gated off).
     static const char* kDspark[] = {

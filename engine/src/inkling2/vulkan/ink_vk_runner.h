@@ -188,11 +188,16 @@ struct InkVulkanRunner {
     // MOE_TB 1 build of the generic pair, for M == 1 decode: one (token, expert) pair per expert
     // means the 4-token register block is dead weight. Bound on RADV GFX1201 (M=1 decode +7%) and
     // NVIDIA (RTX 5060 Ti decode +4%), byte-identical dumps; elsewhere these alias the 4-token pipelines.
-    vk::Pipeline p_moe_gu_m1, p_moe_dn_m1, p_moe_gudn_m1;
+    vk::Pipeline p_moe_gu_m1, p_moe_dn_m1, p_moe_gudn_m1, p_moe_gudn;
     vk::Pipeline p_moe_gu_var_m1[6], p_moe_dn_var_m1[6];
     bool moe_var_ok[6] = {false, false, false, false, false, false};
     // 128 experts, top 8: an expert gets M * 8 / 128 tokens on average, so the 8-token block fills from M 128.
     static constexpr int kMoePfMinM = 128;
+    // STRATA_VK_MOE_PF_MIN_M overrides the MOE_TB 8 crossover for experiments.
+    int moe_pf_min_m = [] {
+        const char* e = std::getenv("STRATA_VK_MOE_PF_MIN_M");
+        return (e && std::atoi(e) > 0) ? std::atoi(e) : kMoePfMinM;
+    }();
     vk::Pipeline p_moe_gu_sf4, p_moe_dn_sf4, p_moe_gu_mx8, p_moe_dn_mx8;
     vk::Pipeline p_moe_gu_sk2, p_moe_dn_sk2, p_moe_gu_sk3, p_moe_dn_sk3, p_moe_gu_sk4, p_moe_dn_sk4, p_moe_gu_sk5, p_moe_dn_sk5;
     vk::Pipeline p_moe_gu_mm_gen, p_moe_dn_mm_gen;
@@ -444,6 +449,7 @@ struct InkVulkanRunner {
         p_moe_gu_m1     = moe_m1 ? cx->pipeline(lib_moe_m1, "ink_moe_gu_situ") : p_moe_gu;
         p_moe_dn_m1     = moe_m1 ? cx->pipeline(lib_moe_m1, "ink_moe_dn") : p_moe_dn;
         p_moe_gudn_m1   = moe_m1 ? cx->pipeline(lib_moe_m1, "ink_moe_gudn") : p_moe_dn_m1;
+        p_moe_gudn      = cx->pipeline(lib_moe, "ink_moe_gudn");
         for (int vi = 0; vi < 6; ++vi) {
             moe_var_ok[vi] = lib_moe_var_m1[vi] >= 0;
             if (!moe_var_ok[vi]) continue;
@@ -2631,8 +2637,8 @@ struct InkVulkanRunner {
                     const char* e = std::getenv("STRATA_VK_NO_MOE_FUSED");
                     return e && e[0] == '1';
                 }();
-                const bool moe_fused_m1 = !moe_fused_no && is_nvidia && M == 1 &&
-                                          lib_moe_m1 >= 0 &&
+                const bool moe_fused_m1 = !moe_fused_no && is_nvidia && M < moe_pf_min_m &&
+                                          (M == 1 ? lib_moe_m1 >= 0 : lib_moe >= 0) &&
                                           layer_dn_mask[ip] == (1u << 15);
                 if (use_mm_gu) {
                     {
@@ -2668,8 +2674,9 @@ struct InkVulkanRunner {
                         // One dispatch for gu+situ+dn: grid (1, n_uniq<=8), acts stay in
                         // shared memory; topk_w moves to binding 10. reduce8 still runs below.
                         vk::Dispatch d;
-                        d.p = &p_moe_gudn_m1;
-                        d.grid[0] = 1; d.grid[1] = 8; d.tg[0] = 512;
+                        d.p = M == 1 ? &p_moe_gudn_m1 : &p_moe_gudn;
+                        d.grid[0] = M == 1 ? 1 : (uint32_t)((M + 3) / 4);
+                        d.grid[1] = (uint32_t)std::min(8 * M, 128); d.tg[0] = 512;
                         d.args = {vk::Arg::BArr(mod->sec4_piece_bufs.data(), (int)mod->sec4_piece_bufs.size(), 0),
                                   vk::Arg::B(mod->expert_dev_buf, ex_off), vk::Arg::B(b_mlp_in),
                                   vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
@@ -2682,7 +2689,7 @@ struct InkVulkanRunner {
                         // variant libs serve layers whose mask needs no mx8/gguf body.
                         {
                             const uint32_t gm = layer_gu_mask[ip];
-                            const vk::Pipeline* pg = M == 1 ? &p_moe_gu_m1 : M >= kMoePfMinM ? &p_moe_gu_pf : &p_moe_gu;
+                            const vk::Pipeline* pg = M == 1 ? &p_moe_gu_m1 : M >= moe_pf_min_m ? &p_moe_gu_pf : &p_moe_gu;
                             // Variants win at decode M==1 (+11.5% tps on RADV GFX1201);
                             // at M>=2 they regress ~7% (measured), so only m1 picks them.
                             if (M == 1 && gm && !(gm & ((1u << 16) | (1u << 20)))) {
@@ -2739,7 +2746,7 @@ struct InkVulkanRunner {
                         // vk V1: generic situ dn kernel covers every codec.
                         {
                             const uint32_t dm = layer_dn_mask[ip];
-                            const vk::Pipeline* pd = M == 1 ? &p_moe_dn_m1 : M >= kMoePfMinM ? &p_moe_dn_pf : &p_moe_dn;
+                            const vk::Pipeline* pd = M == 1 ? &p_moe_dn_m1 : M >= moe_pf_min_m ? &p_moe_dn_pf : &p_moe_dn;
                             if (M == 1 && dm && !(dm & ((1u << 16) | (1u << 20)))) {
                                 int pick = (dm & (1u << 15)) ? 0 : 1;
                                 const uint32_t skb = dm & 0x1FCu;
