@@ -2619,7 +2619,11 @@ struct InkVulkanRunner {
                     if (e0) return (e0[0] == '1') ? 3 : 0;
                     // IntelMesa opt-in: M8 tile variant is KLD-parity verified on B60
                     // (+20% prefill, decode bit-exact). M16 stays elsewhere.
-                    return (is_borealis || is_radv_gfx1201 ||
+                    // NVIDIA: prefill-only win — coopmat pair measured +20..+30%
+                    // prefill on RTX 5060 Ti (SQ-10, M=512 chunks) but -55..-68%
+                    // at decode M<=32, so the default mm_min_m=48 keeps decode on
+                    // the generic pair (decode M>=48 would still regress).
+                    return (is_borealis || is_radv_gfx1201 || is_nvidia ||
                             cx->driver_id() == vk::Context::kDriverIntelMesa) ? 3 : 0;
                 }();
                 static const int mm_min_m = [this] {
