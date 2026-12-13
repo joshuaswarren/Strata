@@ -2635,7 +2635,8 @@ struct InkVulkanRunner {
                 const bool use_mm_dn = (mm_sel & 2) && mm_ok && lib_moe_mm >= 0 && M >= mm_min_m &&
                                        ((layer_gu_mask[ip] | layer_dn_mask[ip]) & ~mm_supp) == 0;
                 // Fused gu+situ+dn single dispatch: one workgroup per unique expert,
-                // acts stay in shared memory; dn phase limited to pure-sf4 layers.
+                // acts stay in shared memory. dn phase covers every codec the generic
+                // pair does (sf4/mx8/sk; gguf stays the matching zero stub).
                 // Default ON on NVIDIA for M<=8 (5060 Ti: +0.5~2% bit-exact; M=32
                 // regresses -5.5% vs the generic pair as the 8*M workgroup cap bites).
                 // STRATA_VK_NO_MOE_FUSED=1 is the kill switch. Untested on RADV/Intel/M1.
@@ -2648,8 +2649,7 @@ struct InkVulkanRunner {
                     return (e && std::atoi(e) > 0) ? std::atoi(e) : 8;
                 }();
                 const bool moe_fused_m1 = !moe_fused_no && is_nvidia && M <= moe_fused_max_m &&
-                                          (M == 1 ? lib_moe_m1 >= 0 : lib_moe >= 0) &&
-                                          layer_dn_mask[ip] == (1u << 15);
+                                          (M == 1 ? lib_moe_m1 >= 0 : lib_moe >= 0);
                 if (use_mm_gu) {
                     {
                         vk::Dispatch d;
