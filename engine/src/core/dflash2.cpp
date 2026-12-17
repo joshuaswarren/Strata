@@ -725,7 +725,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
         const auto& succ_t = find("candidate_selector.successor_codebook");
         const bool cb_q4 = pred_t.dtype == "q4_0";
         // Overlap tree tail-sink + df2_select_tree on cs2_ concurrently with linear df2_select on cs
-        // (fn_ is dead after line 699 and disjoint from topscratch_; out_tok_[32..79] is disjoint from out_tok_[0..31]).
+        // (fn_ is dead after line 699 and disjoint from topscratch_; out_tok_[32..111] is disjoint from out_tok_[0..31]).
         const bool tree_fork = tree_mode_ && cs2_ != nullptr && ev_hs_[0] != nullptr && ev_hs_[1] != nullptr && prof_ == nullptr;
         if (tree_fork) {
             cudaEventRecord(ev_hs_[0], cs);
@@ -740,17 +740,19 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
             cudaStream_t tcs = tree_fork ? cs2_ : cs;
             float* d_lzt = nullptr;
             if (tree_sink_) {
-                d_lzt = reinterpret_cast<float*>(out_tok_ + 72);
+                d_lzt = reinterpret_cast<float*>(out_tok_ + 112);
                 df2_logits_tail_sink(logits_, (int) n_dvocab_, topval_, ndraft_, d_lzt, tcs,
                                      tree_fork ? fn_ : reinterpret_cast<float*>(topscratch_));
             }
+            // The tree arrays are laid out for TreePlan::kMaxT nodes each: tok[16] @32, parent[16] @48,
+            // depth[16] @64, anc_mask[16] @80, reach[16] @96 (the tail-sink scratch sits at +112).
             df2_select_tree(hsel_, topval_, toptok_,
                             reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
                             reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
-                            rank_, ndraft_, d_meta_ + 16,
-                            out_tok_ + 32, out_tok_ + 40, out_tok_ + 48,
-                            reinterpret_cast<uint32_t*>(out_tok_ + 56),
-                            reinterpret_cast<float*>(out_tok_ + 64),
+                            rank_, ndraft_, tree_max_t_, d_meta_ + 16,
+                            out_tok_ + 32, out_tok_ + 48, out_tok_ + 64,
+                            reinterpret_cast<uint32_t*>(out_tok_ + 80),
+                            reinterpret_cast<float*>(out_tok_ + 96),
                             nullptr, nullptr, tcs, cb_q4, d_lzt);
             if (tree_fork) {
                 cudaEventRecord(ev_hs_[1], cs2_);
@@ -926,21 +928,36 @@ void Dflash2Drafter::set_tree_mode(bool on, bool tail_sink) {
     tree_sink_ = tail_sink;
 }
 
+void Dflash2Drafter::set_tree_max_t(int n) {
+    n = std::max(1, std::min(n, strata::spec::TreePlan::kMaxT));
+    if (n == tree_max_t_) return;
+    const OnDevice on_device(device_);
+    cudaDeviceSynchronize();
+    for (auto& e : exec_tree_)
+        if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    graph_taps_ = nullptr;
+    tree_max_t_ = n;
+}
+
 void Dflash2Drafter::last_tree(strata::spec::TreePlan& plan) const {
     plan = {};
     if (!tree_mode_ || h_out_ == nullptr) return;
-    const int n_nodes = std::min(ndraft_ + 1, strata::spec::TreePlan::kMaxT);
-    plan.T = n_nodes;
+    const int cap = std::min(tree_max_t_, strata::spec::TreePlan::kMaxT);
     const volatile int32_t* pi = h_out_;
     const volatile uint32_t* pu = reinterpret_cast<const volatile uint32_t*>(h_out_);
     const volatile float* pf = reinterpret_cast<const volatile float*>(h_out_);
-    for (int u = 0; u < n_nodes; ++u) {
+    int n_nodes = 0;
+    for (int u = 0; u < cap; ++u) {
+        const int32_t par = pi[48 + u];
+        if (u > 0 && (par == -2 || par < -1)) break;   // the selector's dry-frontier sentinel
         plan.tok[u] = pi[32 + u];
-        plan.parent[u] = pi[40 + u];
-        plan.depth[u] = pi[48 + u];
-        plan.anc_mask[u] = pu[56 + u];
-        plan.reach[u] = pf[64 + u];
+        plan.parent[u] = par;
+        plan.depth[u] = pi[64 + u];
+        plan.anc_mask[u] = pu[80 + u];
+        plan.reach[u] = pf[96 + u];
+        ++n_nodes;
     }
+    plan.T = n_nodes;
 }
 
 bool Dflash2Drafter::prepare(const float* taps, std::string& err) {

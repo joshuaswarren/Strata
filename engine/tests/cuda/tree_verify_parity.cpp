@@ -8,6 +8,7 @@
 #include "strata/spec/ubtree.hpp"
 
 #include <cuda_fp16.h>
+#include "fp16_bits.h"
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -149,7 +150,7 @@ int main(int argc, char** argv) {
         for (uint16_t& x : succ_cb) x = f32_to_bf16(nd(rng) * 0.25f);
         const int32_t anchor = 5;
 
-        const auto ref = strata::spec::select_ubtree_host(ROWS, anchor, cand.data(), [&](int d, int32_t prev, float out[16]) {
+        const auto score_fn = [&](int d, int32_t prev, float out[16]) {
             for (int j = 0; j < 16; ++j) {
                 const int t = cand[d * 16 + j];
                 float acc = 0.0f;
@@ -157,7 +158,9 @@ int main(int argc, char** argv) {
                     acc += bf16_to_f32_h(succ_cb[t * RANK + r]) * (bf16_to_f32_h(pred_cb[prev * RANK + r]) * hp[d * RANK + r]);
                 out[j] = unary[d * 16 + j] + 0.75f * acc;
             }
-        });
+        };
+        const auto ref8 = strata::spec::select_ubtree_host(ROWS, 8, anchor, cand.data(), score_fn);
+        const auto ref16 = strata::spec::select_ubtree_host(ROWS, 16, anchor, cand.data(), score_fn);
 
         float *d_hp = nullptr, *d_un = nullptr, *d_reach = nullptr, *d_fprob = nullptr;
         int32_t *d_cand = nullptr, *d_anc_tok = nullptr, *d_otok = nullptr, *d_opar = nullptr, *d_odep = nullptr, *d_ftok = nullptr;
@@ -166,8 +169,8 @@ int main(int argc, char** argv) {
         ck(cudaMalloc(&d_hp, hp.size() * 4), "m"); ck(cudaMalloc(&d_un, unary.size() * 4), "m");
         ck(cudaMalloc(&d_cand, cand.size() * 4), "m"); ck(cudaMalloc(&d_pred, pred_cb.size() * 2), "m");
         ck(cudaMalloc(&d_succ, succ_cb.size() * 2), "m"); ck(cudaMalloc(&d_anc_tok, 4), "m");
-        ck(cudaMalloc(&d_otok, 32), "m"); ck(cudaMalloc(&d_opar, 32), "m"); ck(cudaMalloc(&d_odep, 32), "m");
-        ck(cudaMalloc(&d_oanc, 32), "m"); ck(cudaMalloc(&d_reach, 32), "m");
+        ck(cudaMalloc(&d_otok, 64), "m"); ck(cudaMalloc(&d_opar, 64), "m"); ck(cudaMalloc(&d_odep, 64), "m");
+        ck(cudaMalloc(&d_oanc, 64), "m"); ck(cudaMalloc(&d_reach, 64), "m");
         ck(cudaMalloc(&d_ftok, 32), "m"); ck(cudaMalloc(&d_fprob, 32), "m");
         ck(cudaMemcpy(d_hp, hp.data(), hp.size() * 4, cudaMemcpyHostToDevice), "cp");
         ck(cudaMemcpy(d_un, unary.data(), unary.size() * 4, cudaMemcpyHostToDevice), "cp");
@@ -176,28 +179,36 @@ int main(int argc, char** argv) {
         ck(cudaMemcpy(d_succ, succ_cb.data(), succ_cb.size() * 2, cudaMemcpyHostToDevice), "cp");
         ck(cudaMemcpy(d_anc_tok, &anchor, 4, cudaMemcpyHostToDevice), "cp");
 
-        df2_select_tree(d_hp, d_un, d_cand, d_pred, d_succ, RANK, ROWS, d_anc_tok,
-                        d_otok, d_opar, d_odep, d_oanc, d_reach, d_ftok, d_fprob, st, false);
-        ck(cudaStreamSynchronize(st), "sync");
+        for (int max_t = 8; max_t <= 16; max_t += 8) {
+            const auto& ref = max_t == 8 ? ref8 : ref16;
+            df2_select_tree(d_hp, d_un, d_cand, d_pred, d_succ, RANK, ROWS, max_t, d_anc_tok,
+                            d_otok, d_opar, d_odep, d_oanc, d_reach, d_ftok, d_fprob, st, false);
+            ck(cudaStreamSynchronize(st), "sync");
 
-        int32_t gtok[8], gpar[8], gdep[8];
-        uint32_t ganc[8];
-        float greach[8];
-        ck(cudaMemcpy(gtok, d_otok, 32, cudaMemcpyDeviceToHost), "d2h");
-        ck(cudaMemcpy(gpar, d_opar, 32, cudaMemcpyDeviceToHost), "d2h");
-        ck(cudaMemcpy(gdep, d_odep, 32, cudaMemcpyDeviceToHost), "d2h");
-        ck(cudaMemcpy(ganc, d_oanc, 32, cudaMemcpyDeviceToHost), "d2h");
-        ck(cudaMemcpy(greach, d_reach, 32, cudaMemcpyDeviceToHost), "d2h");
+            int32_t gtok[16], gpar[16], gdep[16];
+            uint32_t ganc[16];
+            float greach[16];
+            ck(cudaMemcpy(gtok, d_otok, 64, cudaMemcpyDeviceToHost), "d2h");
+            ck(cudaMemcpy(gpar, d_opar, 64, cudaMemcpyDeviceToHost), "d2h");
+            ck(cudaMemcpy(gdep, d_odep, 64, cudaMemcpyDeviceToHost), "d2h");
+            ck(cudaMemcpy(ganc, d_oanc, 64, cudaMemcpyDeviceToHost), "d2h");
+            ck(cudaMemcpy(greach, d_reach, 64, cudaMemcpyDeviceToHost), "d2h");
 
-        bool eq = true;
-        float max_rerr = 0.0f;
-        for (int u = 0; u < 8; ++u) {
-            if (gtok[u] != ref.tok[u] || gpar[u] != ref.parent[u] || gdep[u] != ref.depth[u] || ganc[u] != ref.anc_mask[u])
-                eq = false;
-            max_rerr = std::max(max_rerr, std::fabs(greach[u] - ref.reach[u]));
+            bool eq = true;
+            float max_rerr = 0.0f;
+            for (int u = 0; u < max_t; ++u) {
+                if (u < ref.T) {
+                    if (gtok[u] != ref.tok[u] || gpar[u] != ref.parent[u] || gdep[u] != ref.depth[u] || ganc[u] != ref.anc_mask[u])
+                        eq = false;
+                    max_rerr = std::max(max_rerr, std::fabs(greach[u] - ref.reach[u]));
+                } else if (gpar[u] != -2) {   // dry-frontier sentinel past the host's plan.T
+                    eq = false;
+                }
+            }
+            std::printf("df2_select_tree BF16 parity (max_t=%d, T=%d): eq=%d max_reach_err=%.3e\n",
+                        max_t, ref.T, eq ? 1 : 0, max_rerr);
+            check(eq && max_rerr < 1e-5f, "df2_select_tree exact match vs host");
         }
-        std::printf("df2_select_tree BF16 parity: eq=%d max_reach_err=%.3e\n", eq ? 1 : 0, max_rerr);
-        check(eq && max_rerr < 1e-5f, "df2_select_tree exact match vs host");
 
         // Test 1b: df2_logits_tail_sink exact FP64 parity + chimera crushing on low-score pool
         {
@@ -242,7 +253,7 @@ int main(int argc, char** argv) {
             float hi_lzt[ROWS];
             for (int r = 0; r < ROWS; ++r) hi_lzt[r] = 20.0f;
             ck(cudaMemcpy(d_lzt, hi_lzt, ROWS * 4, cudaMemcpyHostToDevice), "cp");
-            df2_select_tree(d_hp, d_un, d_cand, d_pred, d_succ, RANK, ROWS, d_anc_tok,
+            df2_select_tree(d_hp, d_un, d_cand, d_pred, d_succ, RANK, ROWS, 8, d_anc_tok,
                             d_otok, d_opar, d_odep, d_oanc, d_reach, d_ftok, d_fprob, st, false, d_lzt);
             ck(cudaStreamSynchronize(st), "sync");
             float crushed[8] = {};
@@ -260,13 +271,13 @@ int main(int argc, char** argv) {
             ck(cudaMemcpy(d_hp, hp.data(), hp.size() * 4, cudaMemcpyHostToDevice), "cp");
             ck(cudaMemcpy(d_pred, pred_s.data(), pred_s.size() * 2, cudaMemcpyHostToDevice), "cp");
             ck(cudaMemcpy(d_succ, succ_s.data(), succ_s.size() * 2, cudaMemcpyHostToDevice), "cp");
-            df2_select_tree(d_hp, d_un, d_cand, d_pred, d_succ, RANK, ROWS, d_anc_tok,
+            df2_select_tree(d_hp, d_un, d_cand, d_pred, d_succ, RANK, ROWS, 8, d_anc_tok,
                             d_otok, d_opar, d_odep, d_oanc, d_reach, nullptr, nullptr, st, false, d_lzt);
             ck(cudaStreamSynchronize(st), "sync");
             float reach_base[8] = {};
             ck(cudaMemcpy(reach_base, d_reach, 32, cudaMemcpyDeviceToHost), "d2h");
             ck(cudaMemcpy(d_hp, hp_s.data(), hp_s.size() * 4, cudaMemcpyHostToDevice), "cp");
-            df2_select_tree(d_hp, d_un, d_cand, d_pred, d_succ, RANK, ROWS, d_anc_tok,
+            df2_select_tree(d_hp, d_un, d_cand, d_pred, d_succ, RANK, ROWS, 8, d_anc_tok,
                             d_otok, d_opar, d_odep, d_oanc, d_reach, nullptr, nullptr, st, false, d_lzt);
             ck(cudaStreamSynchronize(st), "sync");
             float reach_sh[8] = {};
@@ -461,6 +472,120 @@ int main(int argc, char** argv) {
     }
 
     // ------------------------------------------------------------------------
+    // Test 3b: the T=16 regime - gdn_conv_l2_tree + gdn_tree_wy_norm (<8>-slot DFS)
+    //          on a 16-node linear chain (0-ULP vs gdn_step_norm_multi) and a
+    //          16-node binary tree (peak DFS stack 3, vs the FP64 oracle).
+    // ------------------------------------------------------------------------
+    {
+        constexpr int T16 = 16;
+        const int32_t TOPOS16[2][T16] = {
+            {-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14},   // linear chain (depth 15)
+            {-1, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7},      // complete binary + tail (depth 4)
+        };
+        const char* TOPO16_NAMES[2] = {"linear16", "binary16"};
+
+        float *q16 = nullptr, *h16 = nullptr, *g16 = nullptr, *b16 = nullptr, *z16 = nullptr;
+        float *y16 = nullptr, *yl16 = nullptr;
+        int32_t *p16 = nullptr, *tc16 = nullptr;
+        uint32_t* a16 = nullptr;
+        void* xq16 = nullptr;
+        ck(cudaMalloc(&q16, (size_t) T16 * C * 4), "m");
+        ck(cudaMalloc(&h16, (size_t) T16 * C * 4), "m");
+        ck(cudaMalloc(&g16, (size_t) T16 * HV * 4), "m");
+        ck(cudaMalloc(&b16, (size_t) T16 * HV * 4), "m");
+        ck(cudaMalloc(&z16, (size_t) T16 * VDIM * 4), "m");
+        ck(cudaMalloc(&y16, (size_t) T16 * VDIM * 4), "m");
+        ck(cudaMalloc(&yl16, (size_t) T16 * VDIM * 4), "m");
+        ck(cudaMalloc(&p16, 2 * T16 * 4), "m");
+        ck(cudaMalloc(&a16, T16 * 4), "m");
+        ck(cudaMalloc(&tc16, (2 + T16) * 4), "m");
+        ck(cudaMalloc(&xq16, (size_t) T16 * (VDIM / 32) * 36), "m");
+
+        std::vector<float> hq16((size_t) T16 * C), hh16((size_t) T16 * C);   // hh16: conv-output mirror for the oracle
+        std::vector<float> hg16((size_t) T16 * HV), hb16((size_t) T16 * HV), hz16((size_t) T16 * VDIM);
+        for (float& x : hq16) x = nd(rng) * 0.4f;
+        for (float& x : hg16) x = -1.0f + std::fabs(nd(rng));
+        for (float& x : hb16) x = 0.05f + std::fabs(nd(rng));
+        for (float& x : hz16) x = nd(rng);
+        ck(cudaMemcpy(q16, hq16.data(), hq16.size() * 4, cudaMemcpyHostToDevice), "cp");
+        ck(cudaMemcpy(g16, hg16.data(), hg16.size() * 4, cudaMemcpyHostToDevice), "cp");
+        ck(cudaMemcpy(b16, hb16.data(), hb16.size() * 4, cudaMemcpyHostToDevice), "cp");
+        ck(cudaMemcpy(z16, hz16.data(), hz16.size() * 4, cudaMemcpyHostToDevice), "cp");
+        ck(cudaMemcpy(d_state, h_state.data(), h_state.size() * 4, cudaMemcpyHostToDevice), "cp");
+        ck(cudaMemcpy(d_hist, h_hist.data(), h_hist.size() * 4, cudaMemcpyHostToDevice), "cp");
+        ck(cudaMemcpy(d_w, h_w.data(), h_w.size() * 4, cudaMemcpyHostToDevice), "cp");
+        ck(cudaMemcpy(d_gam, h_gam.data(), h_gam.size() * 4, cudaMemcpyHostToDevice), "cp");
+
+        for (int ti = 0; ti < 2; ++ti) {
+            ck(cudaMemcpy(d_state, h_state.data(), h_state.size() * 4, cudaMemcpyHostToDevice), "cp");  // commit mutates d_state; reset per topology
+            uint32_t anc[T16] = {};
+            for (int u = 1; u < T16; ++u) anc[u] = anc[TOPOS16[ti][u]] | (1u << TOPOS16[ti][u]);
+            ck(cudaMemcpy(p16, TOPOS16[ti], T16 * 4, cudaMemcpyHostToDevice), "cp");
+            int32_t h_dfs[T16] = {};
+            const int msp = strata::spec::pack_tree_dfs_ops(TOPOS16[ti], T16, h_dfs);
+            check(msp <= 8, "dfs_ops T=16 peak stack <= 8 (kDfsSlots)");
+            ck(cudaMemcpy(p16 + T16, h_dfs, T16 * 4, cudaMemcpyHostToDevice), "cp");
+            ck(cudaMemcpy(a16, anc, T16 * 4, cudaMemcpyHostToDevice), "cp");
+
+            gdn_conv_l2_tree(d_hist, q16, d_w, h16, C, 2 * HK, EPS, T16, p16, st);
+            gdn_tree_wy_norm(d_state, h16, C, g16, b16, z16, d_gam, EPS, y16, HK, HV, T16, p16, a16, st, xq16, p16 + T16);
+            ck(cudaStreamSynchronize(st), "sync");
+
+            std::vector<float> got_y((size_t) T16 * VDIM);
+            ck(cudaMemcpy(got_y.data(), y16, got_y.size() * 4, cudaMemcpyDeviceToHost), "d2h");
+            ck(cudaMemcpy(hh16.data(), h16, hh16.size() * 4, cudaMemcpyDeviceToHost), "d2h");   // conv output for the oracle
+            std::vector<float> st_after(h_state.size());
+            ck(cudaMemcpy(st_after.data(), d_state, st_after.size() * 4, cudaMemcpyDeviceToHost), "d2h");
+            check(std::memcmp(st_after.data(), h_state.data(), h_state.size() * 4) == 0,
+                  "gdn_tree_wy_norm T=16: state must remain strictly read-only");
+
+            std::vector<double> ref_y;
+            std::vector<std::vector<double>> ref_snodes;
+            gdn_tree_fp64_oracle(h_state, hh16, hg16, hb16, hz16, h_gam, EPS, HK, HV, T16, TOPOS16[ti], ref_y, ref_snodes);
+            double max_err = 0.0;
+            for (size_t i = 0; i < got_y.size(); ++i)
+                max_err = std::max(max_err, std::fabs((double) got_y[i] - ref_y[i]));
+            std::printf("gdn_tree_wy [T=16 %s]: max_abs_err=%.3e dfs_peak=%d\n", TOPO16_NAMES[ti], max_err, msp);
+            check(max_err < 2e-5, "gdn_tree_wy_norm T=16 within 2e-5 vs FP64 oracle");
+
+            if (ti == 0) {
+                gdn_step_norm_multi(d_state, h16, C, g16, b16, z16, d_gam, EPS, yl16, HK, HV, T16, nullptr, st, 0, nullptr);
+                ck(cudaStreamSynchronize(st), "sync");
+                std::vector<float> lin_y((size_t) T16 * VDIM);
+                ck(cudaMemcpy(lin_y.data(), yl16, lin_y.size() * 4, cudaMemcpyDeviceToHost), "d2h");
+                const bool exact_lin = (std::memcmp(got_y.data(), lin_y.data(), got_y.size() * 4) == 0);
+                std::printf("  vs gdn_step_norm_multi [linear T=16]: bitwise_exact=%d\n", exact_lin ? 1 : 0);
+                check(exact_lin, "gdn_tree_dfs_split8<8> is 0-ULP bitwise identical to gdn_step_norm_multi on linear T=16");
+            }
+
+            // Commit along the deepest root->leaf path: tc = {n_keep, pos0, path...}
+            {
+                int path[T16], len = 0, cur = T16 - 1;
+                while (cur >= 0) { path[len++] = cur; cur = TOPOS16[ti][cur]; }
+                std::reverse(path, path + len);
+                int32_t tc_host[2 + T16] = {};
+                tc_host[0] = len; tc_host[1] = 100;
+                for (int k = 0; k < len; ++k) tc_host[2 + k] = path[k];
+                ck(cudaMemcpy(tc16, tc_host, sizeof tc_host, cudaMemcpyHostToDevice), "cp");
+                gdn_tree_commit_layers(d_state, (int64_t) S * HV * S + (int64_t) C * 3, (int64_t) S * HV * S,
+                                       q16, (int64_t) T16 * C, h16, (int64_t) T16 * C, g16, b16, (int64_t) T16 * HV,
+                                       C, HK, HV, 1, tc16, st);
+                ck(cudaStreamSynchronize(st), "sync");
+                std::vector<float> committed_s(h_state.size());
+                ck(cudaMemcpy(committed_s.data(), d_state, committed_s.size() * 4, cudaMemcpyDeviceToHost), "d2h");
+                double s_err = 0.0;
+                for (size_t i = 0; i < committed_s.size(); ++i)
+                    s_err = std::max(s_err, std::fabs((double) committed_s[i] - ref_snodes[(size_t) path[len - 1]][i]));
+                std::printf("gdn_tree_commit_layers [T=16 %s path len=%d]: max_state_err=%.3e\n",
+                            TOPO16_NAMES[ti], len, s_err);
+                check(s_err < 2e-5, "gdn_tree_commit_layers T=16 matches FP64 oracle at path end");
+            }
+        }
+        cudaFree(q16); cudaFree(h16); cudaFree(g16); cudaFree(b16); cudaFree(z16);
+        cudaFree(y16); cudaFree(yl16); cudaFree(p16); cudaFree(a16); cudaFree(tc16); cudaFree(xq16);
+    }
+
+    // ------------------------------------------------------------------------
     // Test 4: qsa_tree_append_ancestors parity (short & capped context)
     // ------------------------------------------------------------------------
     {
@@ -524,7 +649,7 @@ int main(int argc, char** argv) {
         for (float& x : h_nk) x = 0.5f + std::fabs(pdist(prng));
         for (float& x : h_nq) x = 0.5f + std::fabs(pdist(prng));
         for (float& x : h_nc) x = 0.5f + std::fabs(pdist(prng));
-        for (uint16_t& w : h_cw) w = __half_as_ushort(__float2half(pdist(prng) * 0.4f));
+        for (uint16_t& w : h_cw) w = f16_bits_of(__float2half(pdist(prng) * 0.4f));
 
         float *d_pk = nullptr, *d_phid = nullptr, *d_pval = nullptr, *d_phist = nullptr;
         float *d_nk = nullptr, *d_nq = nullptr, *d_nc = nullptr;
@@ -624,7 +749,7 @@ int main(int argc, char** argv) {
                         const int p = depth - PHIST + 3 * k;
                         const double x = (p >= 0) ? norm_all[(size_t) anc[p] * PD + c]
                                                   : double(h_hist0[(size_t) c * PHIST + (PHIST + p)]);
-                        const double wk = double(__half2float(__ushort_as_half(h_cw[c * 4 + k])));
+                        const double wk = double(__half2float(f16_from_bits(h_cw[c * 4 + k])));
                         sum += x * wk;
                     }
                     const double act = sum / (1.0 + std::exp(-sum));
