@@ -9,6 +9,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 
 #include <cuda_fp16.h>
+#include "fp16_bits.h"
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -41,7 +42,7 @@ void test_type(int ggml_type, const char* name, int n_in, int n_out, bool bench)
             for (int b = 0; b < nb; ++b) {
                 uint8_t* blk = h_w.data() + ((size_t) r * nb + b) * 34u;
                 const __half dh = __float2half_rn(0.005f + 0.015f * ((float) (rng() & 255) / 255.0f));
-                const uint16_t db = __half_as_ushort(dh);
+                const uint16_t db = f16_bits_of(dh);
                 blk[0] = (uint8_t) (db & 0xffu);
                 blk[1] = (uint8_t) (db >> 8);
                 for (int j = 0; j < 32; ++j) {
@@ -58,7 +59,7 @@ void test_type(int ggml_type, const char* name, int n_in, int n_out, bool bench)
                 for (int j = 0; j < 192; ++j) blk[j] = (uint8_t) (rng() & 0xffu);
                 for (int s = 0; s < 16; ++s) blk[192 + s] = (uint8_t) (int8_t) ((int) (rng() % 63) - 31);
                 const __half dh = __float2half_rn(0.004f + 0.008f * ((float) (rng() & 255) / 255.0f));
-                const uint16_t db = __half_as_ushort(dh);
+                const uint16_t db = f16_bits_of(dh);
                 blk[208] = (uint8_t) (db & 0xffu);
                 blk[209] = (uint8_t) (db >> 8);
             }
@@ -80,7 +81,7 @@ void test_type(int ggml_type, const char* name, int n_in, int n_out, bool bench)
             for (int b = 0; b < nb; ++b) {
                 uint8_t* blk = h_w.data() + ((size_t) target * nb + b) * 34u;
                 const __half dh = __float2half_rn(0.02f);
-                const uint16_t db = __half_as_ushort(dh);
+                const uint16_t db = f16_bits_of(dh);
                 blk[0] = (uint8_t) (db & 0xffu);
                 blk[1] = (uint8_t) (db >> 8);
                 for (int j = 0; j < 32; ++j) {
@@ -94,7 +95,7 @@ void test_type(int ggml_type, const char* name, int n_in, int n_out, bool bench)
                 uint8_t* blk = h_w.data() + ((size_t) target * nsb + sb) * 210u;
                 for (int s = 0; s < 16; ++s) blk[192 + s] = (uint8_t) (int8_t) 16;
                 const __half dh = __float2half_rn(0.01f);
-                const uint16_t db = __half_as_ushort(dh);
+                const uint16_t db = f16_bits_of(dh);
                 blk[208] = (uint8_t) (db & 0xffu);
                 blk[209] = (uint8_t) (db >> 8);
                 // Set q6 roughly aligned with sign of x
