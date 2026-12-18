@@ -199,14 +199,55 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_m(const float* __restrict__ t
     }
 }
 
+// STRATA_Q4_HC_ROT1: the rot[] table and group rstd of k_hc_nd depend only on h / norm_w / eps, not on the row.
+// Computing them once in a single-block kernel and letting every k_hc_nd block read them from global memory
+// removes (grid-1)x redundant 8192-element FWHT work; the arithmetic below is the same instruction sequence
+// as k_hc_nd's (same block shape, same orders), so rot / rstd are bit-identical.
+__global__ void __launch_bounds__(128) k_hc_rot1(const float* __restrict__ h, const float* __restrict__ w, float eps,
+                                                 float* __restrict__ rot_g, float* __restrict__ rstd_g) {
+    constexpr int D = 2048, K = 8192;
+    __shared__ __align__(16) float rot[K];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const float4* hg4 = reinterpret_cast<const float4*>(h + static_cast<size_t>(warp) * D);
+    const float4* wg4 = reinterpret_cast<const float4*>(w + static_cast<size_t>(warp) * D);
+    float4 hv[16], nw[16];
+#pragma unroll
+    for (int sl = 0; sl < 16; ++sl) { hv[sl] = hg4[sl * 32 + lane]; nw[sl] = wg4[sl * 32 + lane]; }
+    float* mine = rot + warp * D;
+#pragma unroll
+    for (int sl = 0; sl < 16; ++sl) *reinterpret_cast<float4*>(mine + sl * 128 + lane * 4) = hv[sl];
+    __syncwarp();
+    float tot = 0.0f;
+#pragma unroll
+    for (int vw = 0; vw < 8; ++vw) {
+        float ss = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { const float v = mine[vw * 32 + lane + 256 * i]; ss += v * v; }
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) ss += __shfl_xor_sync(0xFFFFFFFFu, ss, off);
+        tot += __shfl_sync(0xFFFFFFFFu, ss, 0);
+    }
+    const float r = rsqrtf(tot / static_cast<float>(D) + eps);
+    if (lane == 0) rstd_g[warp] = r;
+#pragma unroll
+    for (int sl = 0; sl < 16; ++sl) {
+        float v[4] = {__fmul_rn(__fmul_rn(hv[sl].x, r), __fadd_rn(1.0f, nw[sl].x)), __fmul_rn(__fmul_rn(hv[sl].y, r), __fadd_rn(1.0f, nw[sl].y)), __fmul_rn(__fmul_rn(hv[sl].z, r), __fadd_rn(1.0f, nw[sl].z)), __fmul_rn(__fmul_rn(hv[sl].w, r), __fadd_rn(1.0f, nw[sl].w))};   // explicit: no contraction
+        dk::fwht128_warp(v, lane);
+        float* dst = rot_g + warp * D + sl * 128 + lane * 4;
+        dst[0] = v[0]; dst[1] = v[1]; dst[2] = v[2]; dst[3] = v[3];
+    }
+}
+
 // STRATA_Q4_D_HC (default on, =0 off), one token: norm + rotation + down + inject in ONE kernel (4 warps = the 4 branches).  Every block recomputes the group RMS and the FWHT-128 rotation of the whole 8192-vector in shared
 // memory with the very operations of the three-kernel path (the summation order of the 256-thread block of k_hc_norm_rot is emulated; the products h * r * (1 + w) are explicit __fmul_rn / __fadd_rn: the
 // compiler would contract them into an FMA and change the last bit, see phaseA-tests/qwen4/decode/hctest.cu), after it has issued every global load up front (weight row, the warp's group of h and of w).
 // It writes t (down), raw (inject) and the four group rstd values (rstd_out, read by k_hc_up_mix_r: hn = h * rstd * (1 + w) is formed there, bit-identical to hn).
 __global__ void __launch_bounds__(128) k_hc_nd(const int8_t* __restrict__ qa, const float* __restrict__ epa, int rows_a, const int8_t* __restrict__ qb, const float* __restrict__ epb, const float* __restrict__ h,
-                                                const float* __restrict__ w, float eps, float* __restrict__ out_a, float* __restrict__ out_b, float* __restrict__ rstd_out) {
+                                                const float* __restrict__ w, float eps, float* __restrict__ out_a, float* __restrict__ out_b, float* __restrict__ rstd_out,
+                                                const float* __restrict__ rot_g) {   // STRATA_Q4_HC_ROT1: rot_g != nullptr -> rot/rstd were computed once by k_hc_rot1; read them, skip the per-block recompute
     constexpr int D = 2048, K = 8192;
     __shared__ __align__(16) float rot[K];
+    const float* rdot = rot_g;
     __shared__ float part[4];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const bool isb = static_cast<int>(blockIdx.x) >= rows_a;
@@ -223,6 +264,7 @@ __global__ void __launch_bounds__(128) k_hc_nd(const int8_t* __restrict__ qa, co
         wv[i] = *reinterpret_cast<const uint2*>(qr + sb * 256 + idx0);
     }
     dk::pdl_trigger();   // STRATA_Q4_D_PDL: k_hc_up_mix_r (launched with the programmatic attribute) may start once every block of this grid is here; it waits for our completion before it reads t / rstd
+    if (!rot_g) {   // rot_g == nullptr: compute rot/rstd in-block (the original fused path); else k_hc_rot1 already published them
     const float4* hg4 = reinterpret_cast<const float4*>(h + static_cast<size_t>(warp) * D);
     const float4* wg4 = reinterpret_cast<const float4*>(w + static_cast<size_t>(warp) * D);
     float4 hv[16], nw[16];
@@ -250,6 +292,8 @@ __global__ void __launch_bounds__(128) k_hc_nd(const int8_t* __restrict__ qa, co
         dk::fwht128_warp(v, lane);
         *reinterpret_cast<float4*>(mine + sl * 128 + lane * 4) = make_float4(v[0], v[1], v[2], v[3]);
     }
+    rdot = rot;
+    }
     __syncthreads();
     float acc = 0.0f;
 #pragma unroll
@@ -258,7 +302,7 @@ __global__ void __launch_bounds__(128) k_hc_nd(const int8_t* __restrict__ qa, co
         const uint32_t ww[2] = {wv[i].x, wv[i].y};
         float s = 0.0f;
 #pragma unroll
-        for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * rot[sb * 256 + idx0 + j];
+        for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * rdot[sb * 256 + idx0 + j];
         acc += ev[i] * s;
     }
 #pragma unroll
@@ -876,7 +920,13 @@ void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, co
     }();
     if (nd && N == 1 && hc == 4 && D == 2048 && rank == 256) {   // two launches instead of three (hn holds the four group rstd values)
         static const int dpb = strata::core::q4_arch_int("STRATA_Q4_HC_DPB", 2, 4);
-        k_hc_nd<<<rank + (q_inj ? hc : 0), 128, 0, s>>>(q_down, e_down, rank, q_inj ? q_inj : q_down, q_inj ? e_inj : e_down, h, norm_w, eps, t, raw, hn);
+        static const bool rot1 = strata::core::q4_arch_flag("STRATA_Q4_HC_ROT1");
+        const float* rot_g = nullptr;
+        if (rot1) {   // publish rot + rstd once; every k_hc_nd block then reads rot from global (bit-identical arithmetic)
+            k_hc_rot1<<<1, 128, 0, s>>>(h, norm_w, eps, rot, hn);
+            rot_g = rot;
+        }
+        k_hc_nd<<<rank + (q_inj ? hc : 0), 128, 0, s>>>(q_down, e_down, rank, q_inj ? q_inj : q_down, q_inj ? e_inj : e_down, h, norm_w, eps, t, raw, hn, rot_g);
         if (dpb == 4) strata::ling32::gpu::launch_pdl(k_hc_up_mix_r_m<4>, dim3(D / 4), dim3(256), 0, s, t, q_up, e_up, h, norm_w, hn, hc, D, 1.0f / static_cast<float>(hc), x);
         else strata::ling32::gpu::launch_pdl(k_hc_up_mix_r, dim3(D / 2), dim3(256), 0, s, t, q_up, e_up, h, norm_w, hn, hc, D, 1.0f / static_cast<float>(hc), x);   // programmatic launch when STRATA_Q4_D_PDL is on (sm_90+), a plain launch otherwise
         return;
