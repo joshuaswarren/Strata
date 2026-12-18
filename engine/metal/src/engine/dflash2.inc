@@ -1202,6 +1202,9 @@ bool Dflash2Drafter::debug_rows(std::vector<float>& rows, std::string& err) {
 }
 
 void Dflash2Drafter::set_tree_mode(bool, bool) {}
+void Dflash2Drafter::set_tree_max_t(int n) {
+    tree_max_t_ = std::max(1, std::min(n, strata::spec::TreePlan::kMaxT));
+}
 void Dflash2Drafter::last_tree(strata::spec::TreePlan& plan) const { plan = {}; }
 
 }  // namespace strata::core
