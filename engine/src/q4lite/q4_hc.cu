@@ -1957,13 +1957,38 @@ __global__ void __launch_bounds__(256) k_s8_split2f_n_rb2(const uint8_t* __restr
     }
 }
 
-template <int NT, int W8>
-__global__ void __launch_bounds__(256) k_hc_up_mix_fn(const float* __restrict__ t_all, const uint8_t* __restrict__ wu, const float* __restrict__ hn_all, int hc, int D,
-                                                      float inv_hc, float* __restrict__ x_all) {
-    __shared__ float trot[NT][256];
-    __shared__ float part[NT][8];
+// STRATA_Q4_HC_TROT_G: compute the up_mix trot transform once per hc_read call into a small global scratch
+// (identical silu+fwht128 math per element -> bit-identical), then every up_mix block stages it through shared
+// memory instead of recomputing 2*NT warp tasks behind a __syncthreads on only 2 of 8 warps.
+static float* g_hc_trot = nullptr;
+static size_t g_hc_trot_cap = 0;
+
+__global__ void __launch_bounds__(64) k_hc_trot(const float* __restrict__ t_all, int NT, float inv_hc, float* __restrict__ trot) {
+    const int tk = blockIdx.x;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    if constexpr (W8) {   // STRATA_Q4_HC_UPMIX_W8: all 8 warps share the trot build (same (tk, half) items as k_hc_up_mix_f_m4_n; per-element math unchanged -> bit-identical)
+    if (warp > 1) return;
+    const float* t = t_all + static_cast<size_t>(tk) * 256 + warp * 128;
+    float v[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] = siluf_(t[lane * 4 + i] * inv_hc);
+    dk::fwht128_warp(v, lane);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) trot[static_cast<size_t>(tk) * 256 + warp * 128 + lane * 4 + i] = v[i];
+}
+
+template <int NT, int W8, int TG>
+__global__ void __launch_bounds__(256) k_hc_up_mix_fn(const float* __restrict__ t_all, const float* __restrict__ trot_g, const uint8_t* __restrict__ wu, const float* __restrict__ hn_all, int hc, int D,
+                                                      float inv_hc, float* __restrict__ x_all) {
+    __shared__ __align__(16) float trot[NT][256];
+    __shared__ float part[NT][8];
+    if constexpr (TG) {
+        const float4* src = reinterpret_cast<const float4*>(trot_g);
+        float4* dst = reinterpret_cast<float4*>(&trot[0][0]);
+        for (int i = threadIdx.x; i < NT * 64; i += blockDim.x) dst[i] = src[i];
+        __syncthreads();
+    }
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if constexpr (!TG && W8) {   // STRATA_Q4_HC_UPMIX_W8: all 8 warps share the trot build (same (tk, half) items as k_hc_up_mix_f_m4_n; per-element math unchanged -> bit-identical)
         for (int task = warp; task < 2 * NT; task += 8) {
             const int tk = task >> 1, half_idx = task & 1;
             const float* t = t_all + static_cast<size_t>(tk) * 256;
@@ -1974,7 +1999,7 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_fn(const float* __restrict__ 
 #pragma unroll
             for (int i = 0; i < 4; ++i) trot[tk][half_idx * 128 + lane * 4 + i] = v[i];
         }
-    } else if (warp < 2) {
+    } else if constexpr (!TG) {
 #pragma unroll
         for (int tk = 0; tk < NT; ++tk) {
             const float* t = t_all + static_cast<size_t>(tk) * 256;
@@ -2026,8 +2051,24 @@ void run_hc_fn(const float* h, const float* norm_w, const uint8_t* w_down, const
         k_s8_split2f_n<NT><<<total_rows, 128, 0, s>>>(w_down, rank, w_inj ? w_inj : w_down, hc, K, rot, t, raw);
     }
     static const bool upmix_w8 = strata::core::q4_arch_flag("STRATA_Q4_HC_UPMIX_W8");
-    if (upmix_w8) k_hc_up_mix_fn<NT, 1><<<D / 2, 256, 0, s>>>(t, w_up, hn, hc, D, 1.0f / static_cast<float>(hc), x);
-    else k_hc_up_mix_fn<NT, 0><<<D / 2, 256, 0, s>>>(t, w_up, hn, hc, D, 1.0f / static_cast<float>(hc), x);
+    static const bool trot_g = strata::core::q4_arch_flag("STRATA_Q4_HC_TROT_G");
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+    if (trot_g) {
+        const size_t need = static_cast<size_t>(NT) * 256 * sizeof(float);
+        if (!g_hc_trot || g_hc_trot_cap < need) {
+            if (g_hc_trot) cudaFree(g_hc_trot);
+            g_hc_trot = nullptr; g_hc_trot_cap = 0;
+            if (cudaMalloc(reinterpret_cast<void**>(&g_hc_trot), need) != cudaSuccess) { (void)cudaGetLastError(); }
+            else g_hc_trot_cap = need;
+        }
+        if (g_hc_trot) {
+            k_hc_trot<<<NT, 64, 0, s>>>(t, NT, inv_hc, g_hc_trot);
+            k_hc_up_mix_fn<NT, 0, 1><<<D / 2, 256, 0, s>>>(t, g_hc_trot, w_up, hn, hc, D, inv_hc, x);
+            return;
+        }
+    }
+    if (upmix_w8) k_hc_up_mix_fn<NT, 1, 0><<<D / 2, 256, 0, s>>>(t, nullptr, w_up, hn, hc, D, inv_hc, x);
+    else k_hc_up_mix_fn<NT, 0, 0><<<D / 2, 256, 0, s>>>(t, nullptr, w_up, hn, hc, D, inv_hc, x);
 }
 
 }  // namespace
