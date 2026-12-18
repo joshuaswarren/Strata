@@ -1907,13 +1907,74 @@ __global__ void __launch_bounds__(128) k_s8_split2f_n(const uint8_t* __restrict_
     }
 }
 
+// Wide-NT RB=2 variant of k_s8_split2f_n: two independent 4-warp row groups share one 256-thread CTA
+// (warps 0-3 -> row 2*blockIdx.x, warps 4-7 -> row 2*blockIdx.x+1).  Each row keeps the same nsb warp
+// split and the same ((p0+p1)+p2)+p3 combine, so every (row, token) value is bit-identical; only the
+// CTA/warp mapping changes (260 -> 130 CTAs, 8 -> 16 warps resident per SM at the same regs/thread).
 template <int NT>
+__global__ void __launch_bounds__(256) k_s8_split2f_n_rb2(const uint8_t* __restrict__ wa, int rows_a, const uint8_t* __restrict__ wb, int rows_b, int K,
+                                                       const float* __restrict__ x, float* __restrict__ out_a, float* __restrict__ out_b) {
+    const int grp = threadIdx.x >> 7;
+    const int warp = (threadIdx.x >> 5) & 3;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 2 + grp;
+    if (row >= rows_a + rows_b) return;
+    const bool isb = row >= rows_a;
+    const int r = isb ? row - rows_a : row;
+    const int nsb = K >> 8, g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+    const uint8_t* wr = (isb ? wb : wa) + static_cast<size_t>(r) * nsb * 262;
+    float acc[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+#pragma unroll 4
+    for (int sb = warp; sb < nsb; sb += 4) {
+        uint32_t ww[2];
+        float eff;
+        ld_s8f(wr + static_cast<size_t>(sb) * 262, g, idx0, ww, eff);
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * K + sb * 256 + idx0);
+            const float4 xa = xp[0], xb = xp[1];
+            const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+            float s = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * xs[j];
+            acc[t] += eff * s;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) acc[t] += __shfl_xor_sync(0xFFFFFFFFu, acc[t], off);
+    __shared__ float part[2][4][NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+        if (lane == 0) part[grp][warp][t] = acc[t];
+    __syncthreads();
+    if (warp == 0 && lane == 0) {
+#pragma unroll
+        for (int t = 0; t < NT; ++t) (isb ? out_b + static_cast<size_t>(t) * rows_b : out_a + static_cast<size_t>(t) * rows_a)[r] = ((part[grp][0][t] + part[grp][1][t]) + part[grp][2][t]) + part[grp][3][t];
+    }
+}
+
+template <int NT, int W8>
 __global__ void __launch_bounds__(256) k_hc_up_mix_fn(const float* __restrict__ t_all, const uint8_t* __restrict__ wu, const float* __restrict__ hn_all, int hc, int D,
                                                       float inv_hc, float* __restrict__ x_all) {
     __shared__ float trot[NT][256];
     __shared__ float part[NT][8];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    if (warp < 2) {
+    if constexpr (W8) {   // STRATA_Q4_HC_UPMIX_W8: all 8 warps share the trot build (same (tk, half) items as k_hc_up_mix_f_m4_n; per-element math unchanged -> bit-identical)
+        for (int task = warp; task < 2 * NT; task += 8) {
+            const int tk = task >> 1, half_idx = task & 1;
+            const float* t = t_all + static_cast<size_t>(tk) * 256;
+            float v[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) v[i] = siluf_(t[half_idx * 128 + lane * 4 + i] * inv_hc);
+            dk::fwht128_warp(v, lane);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) trot[tk][half_idx * 128 + lane * 4 + i] = v[i];
+        }
+    } else if (warp < 2) {
 #pragma unroll
         for (int tk = 0; tk < NT; ++tk) {
             const float* t = t_all + static_cast<size_t>(tk) * 256;
@@ -1957,8 +2018,16 @@ void run_hc_fn(const float* h, const float* norm_w, const uint8_t* w_down, const
                float* x, cudaStream_t s) {
     k_hc_norm_rot<<<dim3(hc, NT), 256, 0, s>>>(h, norm_w, hc, D, eps, hn, rot);
     const int K = hc * D;
-    k_s8_split2f_n<NT><<<rank + (w_inj ? hc : 0), 128, 0, s>>>(w_down, rank, w_inj ? w_inj : w_down, hc, K, rot, t, raw);
-    k_hc_up_mix_fn<NT><<<D / 2, 256, 0, s>>>(t, w_up, hn, hc, D, 1.0f / static_cast<float>(hc), x);
+    const int total_rows = rank + (w_inj ? hc : 0);
+    static const bool rb2 = strata::core::q4_arch_flag("STRATA_Q4_HC_SPLIT2_RB2");
+    if (rb2 && NT >= 8 && (total_rows & 1) == 0 && (rank & 1) == 0) {
+        k_s8_split2f_n_rb2<NT><<<total_rows / 2, 256, 0, s>>>(w_down, rank, w_inj ? w_inj : w_down, hc, K, rot, t, raw);
+    } else {
+        k_s8_split2f_n<NT><<<total_rows, 128, 0, s>>>(w_down, rank, w_inj ? w_inj : w_down, hc, K, rot, t, raw);
+    }
+    static const bool upmix_w8 = strata::core::q4_arch_flag("STRATA_Q4_HC_UPMIX_W8");
+    if (upmix_w8) k_hc_up_mix_fn<NT, 1><<<D / 2, 256, 0, s>>>(t, w_up, hn, hc, D, 1.0f / static_cast<float>(hc), x);
+    else k_hc_up_mix_fn<NT, 0><<<D / 2, 256, 0, s>>>(t, w_up, hn, hc, D, 1.0f / static_cast<float>(hc), x);
 }
 
 }  // namespace

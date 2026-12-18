@@ -346,14 +346,27 @@ __global__ void __launch_bounds__(128) k_s8f_split(const uint8_t* __restrict__ W
     }
 }
 
+// STRATA_Q4_GEMV_KRB: rows per warp of the wide-window file-form kernel (NT > 4).  RB only changes the
+// CTA/warp -> row mapping: each (row, token) keeps the same nsb warp split, the same per-token K-order and
+// the same fixed part combine, so every output is bit-identical.  Smaller RB shrinks acc[RB][NT]
+// (NT = 16: 168 regs at RB = 4 -> 106 at RB = 2) and buys SM occupancy at the cost of more CTAs.
+template <int NT, int RB>
+void launch_f_r(const uint8_t* W, int rows, int K, const float* x, float* out, int out_stride, int nv, cudaStream_t s) {
+    const int nsb = K >> 8;
+    if (nsb >= 16) k_s8_nt<4, NT, RB, true><<<(rows + RB - 1) / RB, 128, 0, s>>>(W, nullptr, rows, K, x, out, out_stride, nv);
+    else if (nsb >= 4) k_s8_nt<2, NT, RB, true><<<(rows + 2 * RB - 1) / (2 * RB), 128, 0, s>>>(W, nullptr, rows, K, x, out, out_stride, nv);
+    else k_s8_nt<1, NT, RB, true><<<(rows + 4 * RB - 1) / (4 * RB), 128, 0, s>>>(W, nullptr, rows, K, x, out, out_stride, nv);
+}
+
 template <int NT>
 void launch_f(const uint8_t* W, int rows, int K, const float* x, float* out, int out_stride, int nv, cudaStream_t s) {
     const int nsb = K >> 8;
     constexpr int kRB = NT >= 9 ? 4 : 2;   // rows per warp of the wide-window kernel
     if constexpr (NT > 4) {   // wide windows over the file form: the same row-blocked kernel (the one-row kernels below are only instantiated for NT <= 4)
-        if (nsb >= 16) k_s8_nt<4, NT, kRB, true><<<(rows + kRB - 1) / kRB, 128, 0, s>>>(W, nullptr, rows, K, x, out, out_stride, nv);
-        else if (nsb >= 4) k_s8_nt<2, NT, kRB, true><<<(rows + 2 * kRB - 1) / (2 * kRB), 128, 0, s>>>(W, nullptr, rows, K, x, out, out_stride, nv);
-        else k_s8_nt<1, NT, kRB, true><<<(rows + 4 * kRB - 1) / (4 * kRB), 128, 0, s>>>(W, nullptr, rows, K, x, out, out_stride, nv);
+        const int krb = strata::core::q4_arch_int("STRATA_Q4_GEMV_KRB", kRB, 2);
+        if (krb == 1) { launch_f_r<NT, 1>(W, rows, K, x, out, out_stride, nv, s); return; }
+        if (krb == 2) { launch_f_r<NT, 2>(W, rows, K, x, out, out_stride, nv, s); return; }
+        launch_f_r<NT, 4>(W, rows, K, x, out, out_stride, nv, s);
         return;
     }
     if constexpr (NT <= 4) {
