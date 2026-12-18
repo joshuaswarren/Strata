@@ -4239,6 +4239,27 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     }
     stamp(g.n_layers, 1, 0);
     if (tap_on_ && !batch_rec_ && tap_file_ != nullptr && !tap_split_) copy_from_mapped(m_tap_, tap_dev_, (int64_t) T * (int64_t) tap_layers_.size() * N, cs);
+    // STRATA_ACT_DUMP=PATH (opt-in diagnostics): append this window's
+    // pre-lm_head rows — T x n_embd fp32 from head_mixed_ — so activation
+    // captures (e.g. an lm_head basis build) see real decode h vectors.
+    static const char* act_dump = [] {
+        const char* p = std::getenv("STRATA_ACT_DUMP");
+        return (p != nullptr && p[0] != '\0') ? p : nullptr;
+    }();
+    if (act_dump != nullptr && head_ != nullptr && head_->loaded() && head_mixed_ != nullptr) {
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(cs, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone) {
+            cudaStreamSynchronize(cs);
+            std::vector<float> h((size_t) T * (size_t) N);
+            if (cudaMemcpy(h.data(), head_mixed_, h.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess) {
+                static std::FILE* act_f = std::fopen(act_dump, "wb");
+                if (act_f != nullptr) {
+                    std::fwrite(h.data(), sizeof(float), h.size(), act_f);
+                    std::fflush(act_f);
+                }
+            }
+        }
+    }
     return true;
 }
 
