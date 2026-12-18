@@ -946,6 +946,31 @@ bool Q4Engine::last_streams(std::vector<float>& out, int rows, std::string& err)
     return cu_ok(cudaMemcpy(out.data(), p_->h, out.size() * sizeof(float), cudaMemcpyDeviceToHost), "streams D2H", err);
 }
 
+// STRATA_Q4_ACT_DUMP=PATH (opt-in diagnostics): append a forward's lm_head
+// inputs - xlast, the fwht128'd rows the head GEMV / vhead read, rows x D
+// fp32 - so activation captures (e.g. an lm_head basis build) see real decode
+// h vectors.  Raw little-endian rows, no header.  Off = one getenv, no cost.
+static const char* q4_act_dump_path() {
+    static const char* p = [] {
+        const char* e = std::getenv("STRATA_Q4_ACT_DUMP");
+        return (e != nullptr && e[0] != '\0') ? e : nullptr;
+    }();
+    return p;
+}
+static void q4_act_dump_flush(cudaStream_t s, const float* dev, int rows, int D) {
+    const char* path = q4_act_dump_path();
+    if (path == nullptr || rows <= 0 || dev == nullptr || s == nullptr) return;
+    std::vector<float> h(static_cast<size_t>(rows) * static_cast<size_t>(D));
+    if (cudaMemcpyAsync(h.data(), dev, h.size() * sizeof(float), cudaMemcpyDeviceToHost, s) != cudaSuccess) return;
+    if (cudaStreamSynchronize(s) != cudaSuccess) return;
+    static std::FILE* f = nullptr;
+    if (f == nullptr) f = std::fopen(path, "wb");
+    if (f != nullptr) {
+        std::fwrite(h.data(), sizeof(float), h.size(), f);
+        std::fflush(f);
+    }
+}
+
 bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err, int* argmax_out) {
     Impl& I = *p_;
     const Q4Cfg& c = m_->cfg;
@@ -2176,6 +2201,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             }
             ok = ok && cu_ok(cudaGraphLaunch(I.gwin[N], s), "window graph launch", err) && cu_ok(cudaGraphLaunch(I.gcom[N], s), "commit graph launch", err);
         }
+        if (ok) q4_act_dump_flush(s, I.xlast, N, D);
         I.win_mode = false; g_win_gemv = false; g_win_dev = -1;
         return ok;
     }
@@ -2318,6 +2344,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             }
         }
         if (!cu_ok(cudaStreamSynchronize(s), "forward", err)) return false;
+        q4_act_dump_flush(s, I.xlast, n_logits, D);
         I.graph_ready = true;
         I.gdn_pos_dirty = true;
         for (int i = 0; i < N; ++i) { I.ple_ctx[0] = I.ple_ctx[1]; I.ple_ctx[1] = ids[i]; }
@@ -2579,6 +2606,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     }
     if (!cu_ok(cudaStreamSynchronize(s), "forward", err)) return false;
     sec("head_sync");
+    q4_act_dump_flush(s, I.xlast, n_logits, D);
     // PLE context: the last ngram - 1 tokens of the sequence
     if (I.seg) {   // n consecutive tokens of each segment's slot
         for (size_t j = 0; j < I.sg_slot.size(); ++j) {
