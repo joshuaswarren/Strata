@@ -17,6 +17,7 @@
 #include "strata/quant/types.hpp"
 
 #include <cuda_fp16.h>
+#include "fp16_bits.h"
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -585,7 +586,7 @@ void run_long_dense_case(int T, cudaStream_t s) {
         for (int k = 0; k < K_in; ++k) {
             const float v = __half2float(__float2half(fdist(rng)));
             h_probe[p][(size_t) k] = v;
-            h_x16[(size_t) probe_rows[p] * K_in + k] = __half_as_ushort(__float2half(v));
+            h_x16[(size_t) probe_rows[p] * K_in + k] = f16_bits_of(__float2half(v));
         }
     }
     // Edge row 1: all zeros; edge row 2: Inf/NaN elements (must sanitize to finite 0, never NaN).

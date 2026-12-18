@@ -1,4 +1,4 @@
-// include/strata/spec/ubtree.hpp - Compact T<=8 UBTree selector & greedy tree walk.
+// include/strata/spec/ubtree.hpp - Compact T<=16 UBTree selector & greedy tree walk.
 //
 // Header-only, no device types: shared between CPU tests, DFlash2 host readback,
 // Verifier tree staging, and the CLI/serve generation loop.
@@ -11,7 +11,7 @@
 namespace strata::spec {
 
 struct TreePlan {
-    static constexpr int kMaxT = 8;
+    static constexpr int kMaxT = 16;
     int T = 1;                             ///< active tree size in [1, kMaxT]
     int32_t tok[kMaxT] = {};               ///< tok[0] = anchor; tok[1..T-1] = drafted tokens
     int32_t parent[kMaxT] = {};            ///< parent[0] = -1; parent[u] in [0, u - 1]
@@ -41,7 +41,7 @@ struct TreePlan {
     }
 
     /// Renewal-reward (Dinkelbach) optimal prefix size T in [1, cap]:
-    /// piecewise marginal row cost (c_slope_lo for T=2..4, c_slope_hi for T=5..8);
+    /// piecewise marginal row cost (c_slope_lo for T=2..4, c_slope_hi for T>=5);
     /// admits node u (1-based size t=u+1) iff reach[u] >= min(max_thresh, max(peak_rate, session_rate) * dC(t)).
     int best_prefix_for_cost(int cap, double c0, double c_slope_hi, double session_rate = 0.0,
                              double max_thresh = 0.42, double c_slope_lo = -1.0) const {
@@ -77,13 +77,17 @@ struct TreePlan {
 };
 
 /// Exact host reference of best-first UBTree expansion (matching df2_select_tree on GPU).
+/// `depth_rows` is the number of drafter rows (candidate distributions) - a node expands only
+/// while its depth < depth_rows; `tree_t` is the emitted node count in [1, TreePlan::kMaxT].
 /// `score_fn(int depth_idx, int32_t prev_tok, float out_scores[16])` fills the 16 unnormalized
-/// logits for candidates `cand_tok[depth_idx * 16 + j]` (depth_idx in [0, rows - 1]).
+/// logits for candidates `cand_tok[depth_idx * 16 + j]` (depth_idx in [0, depth_rows - 1]).
 template <typename ScoreFn>
-inline TreePlan select_ubtree_host(int rows, int32_t anchor_tok, const int32_t* cand_tok, ScoreFn&& score_fn) {
+inline TreePlan select_ubtree_host(int depth_rows, int tree_t, int32_t anchor_tok, const int32_t* cand_tok,
+                                   ScoreFn&& score_fn) {
     TreePlan plan{};
-    rows = std::clamp(rows, 0, TreePlan::kMaxT - 1);
-    plan.T = rows + 1;
+    depth_rows = std::clamp(depth_rows, 0, TreePlan::kMaxT - 1);
+    tree_t = std::clamp(tree_t, 1, TreePlan::kMaxT);
+    plan.T = tree_t;
     plan.tok[0] = anchor_tok;
     plan.parent[0] = -1;
     plan.depth[0] = 0;
@@ -97,12 +101,12 @@ inline TreePlan select_ubtree_host(int rows, int32_t anchor_tok, const int32_t* 
         int j;
         float reach;
     };
-    Cand frontier[64];
+    Cand frontier[256];
     int f_n = 0;
 
     auto expand = [&](int u) {
         const int d = plan.depth[u];
-        if (d >= rows) return;
+        if (d >= depth_rows) return;
         float sc[16];
         score_fn(d, plan.tok[u], sc);
         float smax = sc[0];
@@ -118,10 +122,11 @@ inline TreePlan select_ubtree_host(int rows, int32_t anchor_tok, const int32_t* 
         const float inv_z = z > 0.0f ? (1.0f / z) : 0.0f;
         for (int j = 0; j < 16; ++j) probs[j] *= inv_z;
 
-        // Push top `rows` children (provably exact: a tree of size rows+1 can never pop > rows children of one node).
+        // Push top children (provably exact: a tree of tree_t nodes can never pop more than
+        // tree_t - 1 children of one node; the 16-candidate row bounds it further).
         bool used[16] = {};
-        const int k_push = std::min(rows, 16);
-        for (int k = 0; k < k_push && f_n < 64; ++k) {
+        const int k_push = std::min(tree_t - 1, 16);
+        for (int k = 0; k < k_push && f_n < 256; ++k) {
             int bj = -1;
             float bv = -1.0f;
             for (int j = 0; j < 16; ++j) {
@@ -138,7 +143,7 @@ inline TreePlan select_ubtree_host(int rows, int32_t anchor_tok, const int32_t* 
     };
 
     expand(0);
-    for (int u = 1; u <= rows; ++u) {
+    for (int u = 1; u < tree_t; ++u) {
         if (f_n <= 0) {
             plan.T = u;
             break;
@@ -159,7 +164,7 @@ inline TreePlan select_ubtree_host(int rows, int32_t anchor_tok, const int32_t* 
         plan.depth[u] = best.depth;
         plan.anc_mask[u] = plan.anc_mask[best.parent] | (1u << best.parent);
         plan.reach[u] = best.reach;
-        if (u < rows) expand(u);
+        if (u + 1 < tree_t) expand(u);
     }
     return plan;
 }
@@ -208,28 +213,29 @@ inline int ubtree_exact_qsa_cap(int64_t pos0, int64_t qsa_cap, int max_cap) {
 }
 
 
-/// Precompute the exact heavy-child-last DFS schedule (max_stack <= 2 for all T <= 14) on host.
+/// Precompute the exact heavy-child-last DFS schedule on host.
 /// Writes T packed words into `ops_out[0..T-1]`:
 ///   bits 0..3:  node index u in [0, T-1]
-///   bits 4..7:  (rslot + 1), where rslot in {-1, 0, 1} is stack slot to restore BEFORE u
-///   bits 8..11: (sslot + 1), where sslot in {-1, 0, 1} is stack slot to save AFTER u
+///   bits 4..7:  (rslot + 1), where rslot in {-1, 0, ..} is stack slot to restore BEFORE u
+///   bits 8..11: (sslot + 1), where sslot in {-1, 0, ..} is stack slot to save AFTER u
 ///   bit  16 on ops_out[0]: 1 iff the tree is strictly linear (parent[u] == u - 1 for all u >= 1).
-/// Returns peak stack depth used (guaranteed <= 2 for all rooted trees with T <= 14).
+/// Returns peak stack depth used (<= 2 for all rooted trees with T <= 14; the slot fields
+/// encode up to 14, and callers size the device stack for the returned peak).
 inline int pack_tree_dfs_ops(const int32_t* parent, int T, int32_t* ops_out) {
     const int n = std::clamp(T, 1, TreePlan::kMaxT);
     uint8_t sz[TreePlan::kMaxT] = {};
-    uint8_t cmask[TreePlan::kMaxT] = {};
+    uint16_t cmask[TreePlan::kMaxT] = {};
     bool linear = (parent[0] == -1);
     for (int u = 0; u < n; ++u) sz[u] = 1u;
     for (int u = n - 1; u >= 1; --u) {
         const int p = std::clamp((int) parent[u], 0, u - 1);
         if (p != u - 1) linear = false;
         sz[p] = (uint8_t) (sz[p] + sz[u]);
-        cmask[p] = (uint8_t) (cmask[p] | (1u << u));
+        cmask[p] = (uint16_t) (cmask[p] | (uint16_t) (1u << u));
     }
-    int dfs_u[TreePlan::kMaxT];
-    int dfs_r[TreePlan::kMaxT];
-    int dfs_pop[TreePlan::kMaxT];
+    int dfs_u[TreePlan::kMaxT + 1];
+    int dfs_r[TreePlan::kMaxT + 1];
+    int dfs_pop[TreePlan::kMaxT + 1];
     int top = 0, sp = 0, max_sp = 0, n_out = 0;
     dfs_u[top] = 0; dfs_r[top] = -1; dfs_pop[top] = 0; ++top;
     while (top > 0) {

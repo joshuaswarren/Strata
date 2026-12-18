@@ -17,6 +17,7 @@
 #include <random>
 #include <vector>
 #include <cuda_fp16.h>
+#include "fp16_bits.h"
 
 namespace {
 
@@ -210,7 +211,7 @@ void run_case(int n_groups, int entries_per_group, bool bench) {
 
 void fill_valid_quant_bytes(int ty, uint8_t* dst, size_t n_rows, size_t cols, std::mt19937& rng) {
     auto put_h = [](uint8_t* p, float v) {
-        const uint16_t h = __half_as_ushort(__float2half_rn(v));
+        const uint16_t h = f16_bits_of(__float2half_rn(v));
         p[0] = (uint8_t) (h & 0xFFu); p[1] = (uint8_t) (h >> 8);
     };
     const size_t row_b = strata::kernels::iq_row_bytes(ty, (int64_t) cols);
@@ -285,7 +286,7 @@ void fill_valid_quant_bytes(int ty, uint8_t* dst, size_t n_rows, size_t cols, st
             for (size_t b = 0; b < nb; ++b) {
                 uint8_t* bp = row + b * 56;
                 for (int i = 0; i < 48; ++i) bp[i] = (uint8_t) (rng() & 0xFFu);
-                const uint16_t dh = __half_as_ushort(__float2half_rn(0.01f));
+                const uint16_t dh = f16_bits_of(__float2half_rn(0.01f));
                 for (int k = 0; k < 4; ++k) {
                     const uint16_t sc = (uint16_t) ((rng() & 0x0FFFu) | (((dh >> (4 * k)) & 0xFu) << 12));
                     bp[48 + 2 * k] = (uint8_t) (sc & 0xFFu);

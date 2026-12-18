@@ -53,7 +53,7 @@ int main() {
         int32_t cand[7 * 16];
         for (int d = 0; d < 7; ++d)
             for (int j = 0; j < 16; ++j) cand[d * 16 + j] = (d + 1) * 100 + j;
-        TreePlan p = select_ubtree_host(7, 10, cand, [](int, int32_t, float sc[16]) {
+        TreePlan p = select_ubtree_host(7, 8, 10, cand, [](int, int32_t, float sc[16]) {
             sc[0] = 8.0f;
             for (int j = 1; j < 16; ++j) sc[j] = 0.0f;
         });
@@ -70,7 +70,7 @@ int main() {
         int32_t cand[7 * 16];
         for (int d = 0; d < 7; ++d)
             for (int j = 0; j < 16; ++j) cand[d * 16 + j] = (d + 1) * 100 + j;
-        TreePlan p = select_ubtree_host(7, 42, cand, [](int d, int32_t, float sc[16]) {
+        TreePlan p = select_ubtree_host(7, 8, 42, cand, [](int d, int32_t, float sc[16]) {
             // Depth 0 (root): two strong competing tokens (p0 ~ 0.55, p1 ~ 0.38)
             if (d == 0) {
                 sc[0] = 4.0f;
@@ -165,7 +165,7 @@ int main() {
 
             const auto dp = knapsack_dp(full, 0, 8);
             const double opt_e = dp[8];
-            const TreePlan plan = select_ubtree_host(7, 0, cand, score_fn);
+            const TreePlan plan = select_ubtree_host(7, 8, 0, cand, score_fn);
             const double ub_e = plan.expected_tokens(8);
             if (std::fabs(ub_e - opt_e) < 1e-5) ++exact_matches;
         }
@@ -221,7 +221,7 @@ int main() {
             auto rec = [&](auto&& self, int u) -> void {
                 if (u == T) {
                     ++total_trees;
-                    int32_t ops[8] = {};
+                    int32_t ops[TreePlan::kMaxT] = {};
                     const int msp = pack_tree_dfs_ops(par, T, ops);
                     if (msp > max_sp_seen) max_sp_seen = msp;
                     check(msp <= 2, "dfs_ops: max_stack <= 2");
@@ -250,6 +250,63 @@ int main() {
             rec(rec, 1);
         }
         check(total_trees == 5914 && max_sp_seen == 2, "dfs_ops: exhaustive 5914/5914 trees T=1..8 verified");
+    }
+
+    // 6b. pack_tree_dfs_ops for the T<=16 regime: exhaustive T=9..10, deterministic
+    // random sample T=11..16.  The 8-slot device stack must cover every peak, and
+    // every packed word must decode to a valid heavy-child-last DFS schedule.
+    {
+        using strata::spec::pack_tree_dfs_ops;
+        using strata::spec::TreePlan;
+        int checked = 0;
+        int max_sp16 = 0;
+        uint64_t rng = 0x9e3779b97f4a7c15ull;
+        auto next_u64 = [&] { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; };
+        auto check_tree = [&](const int32_t* par, int T) {
+            int32_t ops[TreePlan::kMaxT] = {};
+            const int msp = pack_tree_dfs_ops(par, T, ops);
+            if (msp > max_sp16) max_sp16 = msp;
+            check(msp <= 8, "dfs_ops16: max_stack <= 8");
+            int cur_state = -1;
+            int stack_state[16];
+            for (int i = 0; i < 16; ++i) stack_state[i] = -99;
+            int seen_mask = 0;
+            for (int st = 0; st < T; ++st) {
+                const int op = ops[st];
+                const int node = op & 15;
+                const int rslot = ((op >> 4) & 15) - 1;
+                const int sslot = ((op >> 8) & 15) - 1;
+                check(node >= 0 && node < T, "dfs_ops16: node index in range");
+                check(rslot < 8 && sslot < 8, "dfs_ops16: slot fields fit the 8-slot stack");
+                if (rslot >= 0) cur_state = stack_state[rslot];
+                check(cur_state == par[node], "dfs_ops16: exact parent state before node");
+                cur_state = node;
+                seen_mask |= (1 << node);
+                if (sslot >= 0) stack_state[sslot] = cur_state;
+            }
+            check(seen_mask == ((1 << T) - 1), "dfs_ops16: visits every node exactly once");
+            ++checked;
+        };
+        for (int T = 9; T <= 10; ++T) {
+            int32_t par[TreePlan::kMaxT];
+            for (int i = 0; i < TreePlan::kMaxT; ++i) par[i] = 0;
+            par[0] = -1;
+            auto rec = [&](auto&& self, int u) -> void {
+                if (u == T) { check_tree(par, T); return; }
+                for (int p = 0; p < u; ++p) { par[u] = p; self(self, u + 1); }
+            };
+            rec(rec, 1);
+        }
+        for (int T = 11; T <= TreePlan::kMaxT; ++T) {
+            for (int s = 0; s < 60000; ++s) {
+                int32_t par[TreePlan::kMaxT];
+                par[0] = -1;
+                for (int u = 1; u < T; ++u) par[u] = (int32_t) (next_u64() % (uint64_t) u);
+                check_tree(par, T);
+            }
+        }
+        check(checked > 400000 && max_sp16 <= 8, "dfs_ops16: T=9..16 schedule pack verified");
+        std::printf("ubtree_test: dfs_ops T<=16 peak stack %d over %d trees\n", max_sp16, checked);
     }
 
     // 7. UbTreeRegimeGate deterministic regime switching & hysteresis tests
