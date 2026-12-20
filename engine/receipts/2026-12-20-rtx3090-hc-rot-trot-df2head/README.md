@@ -1,0 +1,60 @@
+# RTX 3090: HC rotation / trot-swizzle / dflash2-head opt-in flags — correctness clean, perf within noise
+
+Date: 2026-12-19/20. Host: jarvis-ml, NVIDIA RTX 3090 (sm_86, 24 GB).
+Engine: `build-q4l-u4/strata-q4-lite` (wB1 kernel work, uncommitted at
+`engine/src/q4lite/q4_hc.cu` + `q4_dflash2_bw.cu`). All flags opt-in env
+gates, default off. 12 prompts x tokens, temp 0, `IDENTICAL` per prompt in
+every leg.
+
+## STRATA_Q4_HC_TROT_SWZ (bench 2026-12-19, `trotswz/`)
+
+Swizzled trot index `((ii<<5)|(ii>>3))&255` in the `k_hc_nd` /
+`k_hc_up_mix` template paths (`NT, SWZ` instantiations). dflash2 N=16 path,
+flock-serialized off/on x3:
+
+| arm | plain tok/s | dflash2 N=16 tok/s |
+|---|---:|---:|
+| off | 108.59 / 115.64 / 116.76 (med 115.64) | 78.61 / 82.34 / 82.61 (med 82.34) |
+| on  | 114.27 / 116.39 / 113.36 (med 114.27) | 80.67 / 81.99 / 81.92 (med 81.92) |
+
+Delta: plain -1.2%, dflash2 -0.5% — inside run-to-run noise. 12/12
+IDENTICAL in all six legs.
+
+## STRATA_Q4_HC_ROT_G (bench 2026-12-20, `out-rotg-20261220T000522Z/`)
+
+`k_hc_nd` recomputes the group RMS + FWHT-128 rotation instead of reading
+the hoisted copy; aimed at the hc kernel's 2.1 ms/round busy share. MTP
+spec K=2, `--gen 192`, interleaved off/on x3, same binary:
+
+| arm | plain tok/s | spec K=2 tok/s | acceptance |
+|---|---:|---:|---|
+| off | 87.69 / 81.00 / 87.86 (med 87.69) | 129.51 / 119.99 / 130.26 (med 129.51) | 0.803 / 0.641 |
+| on  | 92.41 / 86.15 / 86.51 (med 86.51) | 137.55 / 129.17 / 132.56 (med 132.56) | 0.803 / 0.641 |
+
+Delta: plain -1.3%, spec +2.4%. The off2 leg (81.00 plain / 119.99 spec)
+was a slow outlier; medians move less than leg spread. Per-prompt
+fingerprints (`fp-*.txt`) are byte-identical across arms (md5
+e60bedf69d38ce22882700df79b0f8c9 x6), 12/12 IDENTICAL, acceptance
+identical — the recompute is bit-exact as designed.
+
+## STRATA_Q4_DF2_HEAD_S8 — bench queued
+
+`q4_dflash2_bw.cu`: when `bw_verify_dense` exceeds its row cap on the vocab
+head, the packed ep-form `gemv_s8_split` (aligned loads, claimed
+bit-identical) replaces the generic S_K file-form GEMV. No bench yet —
+`run-df2head-14198.sh` (ABBA off/on x3, dflash2 `--tree 16 --draft-conf
+0.35`, PACK_S8+PACK_PARTIAL env held constant, `qwen4-dflash2-q4.pack`
+drafter) is flock-serialized behind the running GPU job.
+
+## #14198 Strata-vs-Betelgeuse ABBA (2026-12-19, `out-abba-20261219T222528Z/`)
+
+Strata leg completed: spec K=2 124.78 tok/s (x1.63 vs plain 76.5).
+Betelgeuse `bel-server` leg failed its health check and never served —
+the matched comparison is incomplete and needs a rerun when the GPU is
+free.
+
+## Status
+
+Correctness: clean everywhere measured. Performance: all deltas within
+noise; no flag shows a defensible win yet. Code stays uncommitted until
+the DF2_HEAD_S8 leg lands and the keep/drop call is made.
