@@ -404,8 +404,9 @@ bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
     for (DevMat* m : mats) need += static_cast<uint64_t>(m->rows) * m->cols + static_cast<uint64_t>(m->rows) * (m->cols / 64) * 4;
     size_t freeb = 0, totalb = 0;
     freeb = static_cast<size_t>(q4_free_device_bytes(device_, nullptr)); (void)totalb;
-    const char* pp = std::getenv("STRATA_Q4_PACK_PARTIAL");
-    const bool partial = pp && pp[0] == 1;
+    // Opt-in (individual switch, not the STRATA_Q4_ARCH master): q4_arch_env_on treats "0" as off and anything else as on,
+    // the same parse as the other individual switches; unset leaves the all-or-nothing path (byte-for-byte).
+    const bool partial = strata::core::q4_arch_env_on("STRATA_Q4_PACK_PARTIAL");
     if (!partial && need + keep_free > freeb) return true;   // not enough room: the plain S8_K GEMV stays
     uint64_t used = 0;
     size_t packed_mats = 0;
