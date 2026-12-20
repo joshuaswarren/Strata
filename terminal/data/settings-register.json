@@ -27724,6 +27724,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_HOST_ATTN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/cuda/ink_elastic_kv_ssd.cuh",
+     "line": 1233,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "inkling2/cuda",
+   "note": "Host-side decode attention over the Tier-1 mapped-RAM KV range (octoling port): CPU threads attend [dev_cap, ssd_base) while the GPU covers Tier 0 + sinks + tree, merged as extra fold splits. Off by default.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_INTELARC",
    "backends": [
     "sycl"
