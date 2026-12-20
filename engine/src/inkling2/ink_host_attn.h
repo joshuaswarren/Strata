@@ -8,11 +8,15 @@
 // the [dev_cap, end) portion of a global visit's decode attention on host threads and hands the GPU one
 // extra partial per KV head to fold into the running online-softmax accumulators.
 //
-// The score arithmetic matches k_ink_flash_gqa_splitk_range: dot(q, k) * (1/sqrt(128)) + rel_table[dist]
-// with dist = clamp(qp - pos, 0, 1024).  One octoling rule travels with it: a position whose weight is
-// below e^-30 of the running max adds less than f32 rounding to the softmax sum, so its V row is never
-// read.  The accumulation order is not the GPU's (no warp split), so partials are numerically equivalent
-// but not bitwise - the flag is opt-in and the default path is unchanged.
+// The score arithmetic replicates k_ink_flash_gqa_splitk_range's SASS: a 128-dim dot as one
+// FMUL + three FFMA per 4-wide lane partial, folded by the kernel's xor-butterfly allreduce
+// (shfl offsets 16,8,4,2,1), then sc = fmaf(dot, 1/sqrt(128), rel_table[dist]) with
+// dist = clamp(qp - pos, 0, 1024).  That makes every score bit-identical to the GPU kernel's.
+// The softmax weights cannot be: __expf lowers to MUFU.EX2 (a hardware approximation the host
+// cannot reproduce), so ha_expf mirrors its shape - exp2f(x * log2e) - and stays within the
+// documented ~2 ulp of MUFU.EX2.  One octoling rule travels with it: a position whose weight is
+// below e^-30 of the running max adds less than f32 rounding to the softmax sum, so its V row is
+// never read.  The flag is opt-in and the default path is unchanged.
 //
 // Pure host code (no CUDA): tests/core/ink_host_attn_test.cpp runs it without a GPU.
 #pragma once
@@ -33,8 +37,34 @@ constexpr int   kHaHeads     = 24;
 constexpr int   kHaKvHeads   = 8;
 constexpr int   kHaDim       = 128;
 constexpr int   kHaRelExtent = 1024;
-constexpr float kHaScale     = 0.08838834764831845f;  // 1/sqrt(128), same constant as k_ink_flash_gqa_splitk
-constexpr float kHaPrune     = 30.0f;                 // skip the V read below e^-30 relative weight
+constexpr float kHaScale     = 0.08838834613561630249f;  // 1/sqrt(128), f32 bits as compiled into the kernel (0x3DB504F3)
+constexpr float kHaLog2E     = 1.4426950216293334961f;   // log2(e), f32 bits the device __expf multiplies by (0x3FB8AA3B)
+constexpr float kHaPrune     = 30.0f;                    // skip the V read below e^-30 relative weight
+
+/// Host mirror of device __expf(x): MUFU.EX2 on the sm_120a path computes ex2(x * log2e) with a
+/// hardware polynomial (~2 ulp); exp2f on the host rounds the same argument differently.  Scores
+/// are bit-identical to the kernel's; weights differ by at most the MUFU approximation error.
+inline float ha_expf(float x) { return std::exp2f(x * kHaLog2E); }
+
+/// The kernel's 128-dim dot: each of 32 lanes chains q[lane*4+d]*k[lane*4+d] as FMUL + 3xFFMA,
+/// then every lane allreduces with shfl_xor offsets 16,8,4,2,1 (all lanes converge to one value).
+/// Replicating that tree makes the host dot bit-identical to the GPU's.
+inline float ha_dot_warp(const float* q, const float* krow) {
+    float p[32];
+    for (int i = 0; i < 32; ++i) {
+        const int d = i * 4;
+        float t = q[d] * krow[d];
+        t = std::fmaf(q[d + 1], krow[d + 1], t);
+        t = std::fmaf(q[d + 2], krow[d + 2], t);
+        p[i] = std::fmaf(q[d + 3], krow[d + 3], t);
+    }
+    for (int o = 16; o >= 1; o >>= 1) {
+        float nxt[32];
+        for (int i = 0; i < 32; ++i) nxt[i] = p[i] + p[i ^ o];  // lockstep: lanes read pre-update values
+        std::memcpy(p, nxt, sizeof(p));
+    }
+    return p[0];
+}
 
 /// One (m, kv-head) unit: the kv head's three query heads over host positions [p0, p1).
 /// `kb`/`vb` point at this kv head's K/V row for position `p0` inside the visit's host tier:
@@ -57,10 +87,8 @@ inline void ink_host_attn_kvhead_f16(const uint16_t* kb, const uint16_t* vb, siz
         float sc[3];
         bool need_v = false;
         for (int r = 0; r < 3; ++r) {
-            float s = 0.0f;
-            const float* qr = q3 + r * kHaDim;
-            for (int d = 0; d < kHaDim; ++d) s += qr[d] * krow[d];
-            sc[r] = s * kHaScale + rt3[r * (kHaRelExtent + 1) + dist];
+            const float dot = ha_dot_warp(q3 + r * kHaDim, krow);
+            sc[r] = std::fmaf(dot, kHaScale, rt3[r * (kHaRelExtent + 1) + dist]);  // FFMA, as in SASS
             need_v |= sc[r] >= mw[r] - kHaPrune;
         }
         if (!need_v) continue;                                   // all three heads prune this position's V row
@@ -69,11 +97,11 @@ inline void ink_host_attn_kvhead_f16(const uint16_t* kb, const uint16_t* vb, siz
         for (int r = 0; r < 3; ++r) {
             if (sc[r] < mw[r] - kHaPrune) continue;              // this head prunes: below f32 rounding
             const float mn = std::max(mw[r], sc[r]);
-            const float al = (lw[r] > 0.0f) ? std::exp(mw[r] - mn) : 0.0f;
-            const float pw = std::exp(sc[r] - mn);
-            lw[r] = lw[r] * al + pw;
+            const float al = (lw[r] > 0.0f) ? ha_expf(mw[r] - mn) : 0.0f;
+            const float pw = ha_expf(sc[r] - mn);
+            lw[r] = std::fmaf(lw[r], al, pw);
             for (int d = 0; d < kHaDim; ++d)
-                a[r][d] = a[r][d] * al + pw * strata::kernels::f32_from_f16(vr[d]);
+                a[r][d] = std::fmaf(pw, strata::kernels::f32_from_f16(vr[d]), a[r][d] * al);
             mw[r] = mn;
         }
     }
