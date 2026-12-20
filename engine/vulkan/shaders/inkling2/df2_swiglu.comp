@@ -1,0 +1,15 @@
+// df2_swiglu.comp - out = silu(g) * u elementwise. flat grid, 256 threads/wg.
+// Port of ink_metal_dflash2.metal:df2_swiglu.
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer GB { float g[]; };
+layout(set=0, binding=1) readonly buffer UB { float u[]; };
+layout(set=0, binding=2) writeonly buffer OB { float o[]; };
+layout(push_constant) uniform PC { int N; } pc;
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    if (int(gid) < pc.N) {
+        const float gv = g[gid];
+        o[gid] = (gv / (1.0 + exp(-gv))) * u[gid];
+    }
+}

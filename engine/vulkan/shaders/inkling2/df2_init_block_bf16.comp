@@ -1,0 +1,28 @@
+// df2_init_block_bf16.comp - row 0 = RMSNorm(embed_w[anchor_tok] (bf16)) * norm_w;
+// rows 1..7 = mask_row. grid (8, 1, 1), 256 threads.
+// Port of ink_metal_dflash2.metal:df2_init_block_bf16.
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer EW { uint16_t embed_w[]; };
+layout(set=0, binding=1) readonly buffer NW { float norm_w[]; };
+layout(set=0, binding=2) readonly buffer MR { float mask_row[]; };
+layout(set=0, binding=3) writeonly buffer XO { float x_out[]; };  // [8, 2304]
+layout(push_constant) uniform PC { int anchor_tok; } pc;
+
+void main() {
+    const uint r = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint dst0 = r * uint(DF2_H);
+    if (r == 0u) {
+        const uint rbase = uint(pc.anchor_tok) * uint(DF2_H);
+        float ss = 0.0;
+        for (uint d = tid; d < uint(DF2_H); d += 256u) {
+            const float v = df2_bf16f(uint(embed_w[rbase + d]));
+            ss += v * v;
+        }
+        const float inv = inversesqrt(ops_tg_sum(ss, tid, 256u) * (1.0 / float(DF2_H)) + DF2_EPS);
+        for (uint d = tid; d < uint(DF2_H); d += 256u)
+            x_out[dst0 + d] = df2_bf16f(uint(embed_w[rbase + d])) * inv * norm_w[d];
+    } else {
+        for (uint d = tid; d < 2304u; d += 256u) x_out[dst0 + d] = mask_row[d];
+    }
+}
