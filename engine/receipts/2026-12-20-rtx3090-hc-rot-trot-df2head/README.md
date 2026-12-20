@@ -55,6 +55,8 @@ free.
 
 ## Status
 
-Correctness: clean everywhere measured. Performance: all deltas within
-noise; no flag shows a defensible win yet. Code stays uncommitted until
-the DF2_HEAD_S8 leg lands and the keep/drop call is made.
+Correctness: clean everywhere measured — all three flags produce
+bit-identical output. Performance: every delta is within noise
+(TROT_SWZ -0.5%/-1.2%, ROT_G +2.4% spec / -1.3% plain, DF2_HEAD_S8
+-0.09%/-0.4%). No flag shows a defensible win; the keep/drop call is a
+code-cleanliness decision, not a perf one. Code stays uncommitted.
