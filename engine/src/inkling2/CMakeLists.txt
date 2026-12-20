@@ -189,6 +189,11 @@ if(STRATA_BUILD_TESTS)
   add_executable(ink_host_sk_test ${_ink_engine_root}/tests/core/ink_host_sk_test.cpp)
   target_link_libraries(ink_host_sk_test PRIVATE strata_inkling_core)
   add_test(NAME ink_host_sk_test COMMAND ink_host_sk_test)
+
+  # The host-side decode attention over the mapped-RAM KV tier against a scalar reference (no GPU)
+  add_executable(ink_host_attn_test ${_ink_engine_root}/tests/core/ink_host_attn_test.cpp)
+  target_link_libraries(ink_host_attn_test PRIVATE strata_inkling_core)
+  add_test(NAME ink_host_attn_test COMMAND ink_host_attn_test)
 endif()
 
 # Optional GPU backend plug-ins (automatically wired when backend lane lands its subfolder!)
