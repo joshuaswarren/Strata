@@ -37,14 +37,26 @@ fingerprints (`fp-*.txt`) are byte-identical across arms (md5
 e60bedf69d38ce22882700df79b0f8c9 x6), 12/12 IDENTICAL, acceptance
 identical — the recompute is bit-exact as designed.
 
-## STRATA_Q4_DF2_HEAD_S8 — bench queued
+## STRATA_Q4_DF2_HEAD_S8 (bench 2026-12-20 04:15-04:20Z, `out-df2head-20261220T041534Z/`)
 
-`q4_dflash2_bw.cu`: when `bw_verify_dense` exceeds its row cap on the vocab
-head, the packed ep-form `gemv_s8_split` (aligned loads, claimed
-bit-identical) replaces the generic S_K file-form GEMV. No bench yet —
-`run-df2head-14198.sh` (ABBA off/on x3, dflash2 `--tree 16 --draft-conf
-0.35`, PACK_S8+PACK_PARTIAL env held constant, `qwen4-dflash2-q4.pack`
-drafter) is flock-serialized behind the running GPU job.
+`q4_dflash2_bw.cu`: the vocab head (V=248320) always exceeds
+`bw_verify_dense`'s row cap, so every dflash2 verify round takes the
+fallback; with the flag the packed ep-form `gemv_s8_split` (aligned loads)
+replaces the generic S_K file-form GEMV. ABBA off/on x3, dflash2
+`--tree 16 --draft-conf 0.35`, PACK_S8+PACK_PARTIAL held constant,
+`qwen4-dflash2-q4.pack` drafter, 12 prompts x 48 tokens:
+
+| arm | plain tok/s | dflash2 N=16 tok/s |
+|---|---:|---:|
+| off | 138.08 / 137.68 / 137.21 (med 137.68) | 91.39 / 91.85 / 90.93 (med 91.39) |
+| on  | 135.04 / 137.98 / 137.15 (med 137.15) | 90.88 / 91.40 / 91.31 (med 91.31) |
+
+Delta: plain -0.4%, dflash2 -0.09% — dead neutral. Deterministic
+fingerprint (per-prompt rounds / tok-per-round / max_acc) is identical
+across all six legs (md5 cd3d04dba53a671e4b3f9da93e0d2f87), 12/12
+IDENTICAL everywhere: the ep-form head GEMV is bit-exact but buys
+nothing measurable — the head is not the round's bottleneck at this
+shape.
 
 ## #14198 Strata-vs-Betelgeuse ABBA (2026-12-19, `out-abba-20261219T222528Z/`)
 
