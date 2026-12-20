@@ -9,10 +9,12 @@
 
 namespace strata::kernels {
 
-constexpr int kTreeMaxT = 8;
+constexpr int kTreeMaxT = 16;
 
-/// Zero-retrain DFlash2 UBTree best-first selector (T <= 8, 0 extra transformer passes).
-/// Writes fixed-capacity tree arrays of length (rows + 1) and optional flat drafts[0..rows-1]/probs[0..rows-1].
+/// Zero-retrain DFlash2 UBTree best-first selector (tree size <= kTreeMaxT, 0 extra transformer passes).
+/// `rows` is the number of drafter rows (candidate distributions): a node expands only while
+/// depth < rows. `max_t` is the emitted node count in [1, kTreeMaxT] (anchor + max_t - 1 nodes).
+/// Writes fixed-capacity tree arrays of length max_t and optional flat drafts[0..rows-1]/probs[0..rows-1].
 /// Exact unigram log-partition tail-mass sink (MFD Lemma 1 / TreeFlash / Spancast):
 /// computes log_z_tail[row] = log(sum_{v not in top16} exp(logits[row, v])) so secondary-fork
 /// chimeras whose true depth>=2 child fell outside top-16 are crushed instead of normalized to 1.0.
@@ -20,7 +22,7 @@ void df2_logits_tail_sink(const float* logits, int n_vocab, const float* topval,
                           float* out_log_z_tail, void* stream, float* part_scratch = nullptr);
 
 void df2_select_tree(const float* hp, const float* unary, const int32_t* tok,
-                     const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
+                     const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows, int max_t,
                      const int32_t* anchor_tok, int32_t* out_tok, int32_t* out_parent,
                      int32_t* out_depth, uint32_t* out_anc, float* out_reach,
                      int32_t* flat_tok, float* flat_prob, void* stream, bool cb_q4 = false,
@@ -31,7 +33,7 @@ void gdn_conv_l2_tree(const float* hist, const float* qkv, const float* w, float
                       int C, int qk_heads, float eps, int T, const int32_t* d_parent, void* stream);
 
 /// Exact Bole/TreeWY nilpotent GDN tree verify + RMSNorm + gamma * sigmoid(z) (+ optional Q8_1 QFUSE).
-/// Reads S_init ONCE, never mutates `state`, exact for any tree topology with T in [1, 8].
+/// Reads S_init ONCE, never mutates `state`, exact for any tree topology with T in [1, kTreeMaxT].
 void gdn_tree_wy_norm(const float* state, const float* hbuf, int C, const float* gate,
                       const float* beta, const float* z, const float* gamma, float eps,
                       float* y, int h_k, int h_v, int T, const int32_t* d_parent,

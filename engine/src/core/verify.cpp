@@ -1219,7 +1219,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped((2 + T) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_) &&
               mapped(2 * strata::spec::TreePlan::kMaxT * 4, (void**) &h_tree_parent_, (void**) &m_tree_parent_) &&
               mapped(strata::spec::TreePlan::kMaxT * 4, (void**) &h_tree_anc_, (void**) &m_tree_anc_) &&
-              mapped(16 * 4, (void**) &h_tree_commit_, (void**) &m_tree_commit_) &&
+              mapped((2 + strata::spec::TreePlan::kMaxT) * 4, (void**) &h_tree_commit_, (void**) &m_tree_commit_) &&
               mapped(T * N * 4, (void**) &h_ple_, (void**) &m_ple_) &&
               mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_) &&
               mapped((size_t) strata::kernels::kVerifyLongT * strata::kernels::kNonfiniteBlocks * 4, (void**) &h_nf_,
@@ -1468,7 +1468,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         d_tree_parent_ = b.take<int32_t>(2 * strata::spec::TreePlan::kMaxT);
         d_tree_anc_ = b.take<uint32_t>(strata::spec::TreePlan::kMaxT);
         step_tree_attn_ = b.take<int32_t>(strata::spec::TreePlan::kMaxT * strata::kernels::kStepCount);
-        d_tree_commit_ = b.take<int32_t>(16);
+        d_tree_commit_ = b.take<int32_t>(2 + strata::spec::TreePlan::kMaxT);
         hist_snap_ = b.take<float>(T * HS);
         ple_key_ = b.take<float>(T * (uint64_t) strata::kernels::NG_HC_DIM); ple_val_ = b.take<float>(T * N);
     };
@@ -4239,6 +4239,27 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     }
     stamp(g.n_layers, 1, 0);
     if (tap_on_ && !batch_rec_ && tap_file_ != nullptr && !tap_split_) copy_from_mapped(m_tap_, tap_dev_, (int64_t) T * (int64_t) tap_layers_.size() * N, cs);
+    // STRATA_ACT_DUMP=PATH (opt-in diagnostics): append this window's
+    // pre-lm_head rows — T x n_embd fp32 from head_mixed_ — so activation
+    // captures (e.g. an lm_head basis build) see real decode h vectors.
+    static const char* act_dump = [] {
+        const char* p = std::getenv("STRATA_ACT_DUMP");
+        return (p != nullptr && p[0] != '\0') ? p : nullptr;
+    }();
+    if (act_dump != nullptr && head_ != nullptr && head_->loaded() && head_mixed_ != nullptr) {
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(cs, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone) {
+            cudaStreamSynchronize(cs);
+            std::vector<float> h((size_t) T * (size_t) N);
+            if (cudaMemcpy(h.data(), head_mixed_, h.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess) {
+                static std::FILE* act_f = std::fopen(act_dump, "wb");
+                if (act_f != nullptr) {
+                    std::fwrite(h.data(), sizeof(float), h.size(), act_f);
+                    std::fflush(act_f);
+                }
+            }
+        }
+    }
     return true;
 }
 
@@ -5852,7 +5873,7 @@ bool Verifier::run_tree(int T, const strata::spec::TreePlan& tree, int64_t pos0,
     return false;
 #else
     if (T < 2 || T > strata::spec::TreePlan::kMaxT || T > tree.T) {
-        err = "verify: run_tree T out of range [2, 8]";
+        err = "verify: run_tree T out of range [2, 16]";
         return false;
     }
     if (next_ != nullptr || lb_ > 0) {
@@ -5896,7 +5917,7 @@ bool Verifier::capture_commit_tree(std::string& err) {
     }
     bool ok = true;
     try {
-        copy_i32_from_mapped(d_tree_commit_, m_tree_commit_, 16, cs_);
+        copy_i32_from_mapped(d_tree_commit_, m_tree_commit_, 2 + strata::spec::TreePlan::kMaxT, cs_);
         copy_i32_from_mapped(commit_, m_commit_, 2 + MT, cs_);
         int64_t n_gdn = 0, n_qsa = 0;
         for (int64_t l = lb_; l < le_; ++l) (is_qsa_layer(g, l) ? n_qsa : n_gdn) += 1;

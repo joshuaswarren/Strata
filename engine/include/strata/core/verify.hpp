@@ -467,6 +467,10 @@ public:
     /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
     const float* final_R(int t) const;
     const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
+    /// The last window's lm_head inputs: T rows of n_embd floats (the final
+    /// mixer's output, pre-head), valid until the next `run`. Diagnostics and
+    /// activation-capture paths only; nullptr when no head is bound.
+    const float* head_mixed_all() const { return next_ ? next_->head_mixed_all() : head_mixed_; }
     /// DFlash2 (before init): keep the tensor of these target layers for every row of each window in a device buffer,
     /// tap_dev() = [max_t][n_taps][n_embd] floats, valid until the next window.  `block_input`: each id names the block input of the layer
     /// after it (after the hyper-connection mix and per-stream norm, before attention: the RadixArk/Qwen4 tap) instead of the layer's own

@@ -17858,6 +17858,9 @@ int main(int argc, char** argv) {
         int S_mtp = S_mtp_wide;   // this request's (set when it starts)
         int S_look = S;   // --draft auto: the widest window a prompt-lookup draft may make for this request (the MTP requests keep the MTP's width, as without DFlash2)
         int df2_serve_win_cap = S;   // lowered at runtime if a DFlash2 verify window graph capture runs out of VRAM
+        // UBTree (STRATA_UBTREE): emit trees as wide as the widest verify window allows.  While
+        // S_mtp <= 8 this is the old kRows-node tree bit for bit; wider needs a STRATA_WINDOW_MAX_T=16 build.
+        if (use_df2) df2.set_tree_max_t(std::min({S_mtp_wide, strata::spec::TreePlan::kMaxT, (int) strata::kernels::kVerifyMaxT}));
         if (use_mtp && S_mtp < S) mtp.set_max_drafts(S_mtp - 1);
         // --pipeline-windows 2 loads the drafter with 8 rows: the serial loop's chain keeps its own length
         else if (use_mtp && mtp.max_t() > S_mtp) mtp.set_max_drafts(S_mtp - 1);
@@ -26848,8 +26851,8 @@ int main(int argc, char** argv) {
                 const bool use_sink = (ureq != 3);
                 if (ureq == 4) ver.set_tree_seq_gdn(true);
                 else df2.set_tree_mode(true, use_sink);
-                std::fprintf(stderr, "strata generate: STRATA_UBTREE=%d active (zero-retrain T<=8 UBTree + 0-ULP DFS GDN, sink=%d, r0_latch=%d)\n",
-                             ubtree_mode, use_sink ? 1 : 0, ureq == 2 ? 1 : 0);
+                std::fprintf(stderr, "strata generate: STRATA_UBTREE=%d active (zero-retrain T<=%d UBTree + 0-ULP DFS GDN, sink=%d, r0_latch=%d)\n",
+                             ubtree_mode, strata::spec::TreePlan::kMaxT, use_sink ? 1 : 0, ureq == 2 ? 1 : 0);
             }
         }
 #endif

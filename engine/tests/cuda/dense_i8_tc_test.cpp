@@ -15,6 +15,7 @@
 #include "strata/prefill/gemm.hpp"
 
 #include <cuda_fp16.h>
+#include "fp16_bits.h"
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -42,7 +43,7 @@ void fill_weights(int ggml_type, int n_in, int n_out, std::vector<uint8_t>& buf,
         for (int r = 0; r < n_out; ++r) {
             for (int b = 0; b < nb; ++b) {
                 uint8_t* p = buf.data() + ((size_t) r * nb + b) * 34u;
-                const uint16_t d = __half_as_ushort(__float2half_rn(0.005f + 0.01f * ((float) (rng() & 255) / 255.0f)));
+                const uint16_t d = f16_bits_of(__float2half_rn(0.005f + 0.01f * ((float) (rng() & 255) / 255.0f)));
                 p[0] = (uint8_t) (d & 0xffu); p[1] = (uint8_t) (d >> 8);
                 for (int j = 0; j < 32; ++j) p[2 + j] = (uint8_t) (int8_t) ((int) (rng() % 255) - 127);
             }
@@ -64,7 +65,7 @@ void fill_weights(int ggml_type, int n_in, int n_out, std::vector<uint8_t>& buf,
             for (int sb = 0; sb < nsb; ++sb) {
                 uint8_t* p = buf.data() + ((size_t) r * nsb + sb) * 110u;
                 for (int j = 0; j < 108; ++j) p[j] = (uint8_t) (rng() & 0xffu);
-                const uint16_t d = __half_as_ushort(__float2half_rn(0.003f + 0.005f * ((float) (rng() & 255) / 255.0f)));
+                const uint16_t d = f16_bits_of(__float2half_rn(0.003f + 0.005f * ((float) (rng() & 255) / 255.0f)));
                 p[108] = (uint8_t) (d & 0xffu); p[109] = (uint8_t) (d >> 8);
             }
         }
@@ -97,7 +98,7 @@ void fill_weights(int ggml_type, int n_in, int n_out, std::vector<uint8_t>& buf,
                 uint8_t* p = buf.data() + ((size_t) r * nsb + sb) * 210u;
                 for (int j = 0; j < 192; ++j) p[j] = (uint8_t) (rng() & 0xffu);
                 for (int s = 0; s < 16; ++s) p[192 + s] = (uint8_t) (int8_t) ((int) (rng() % 63) - 31);
-                const uint16_t d = __half_as_ushort(__float2half_rn(0.003f + 0.006f * ((float) (rng() & 255) / 255.0f)));
+                const uint16_t d = f16_bits_of(__float2half_rn(0.003f + 0.006f * ((float) (rng() & 255) / 255.0f)));
                 p[208] = (uint8_t) (d & 0xffu); p[209] = (uint8_t) (d >> 8);
             }
         }
@@ -106,7 +107,7 @@ void fill_weights(int ggml_type, int n_in, int n_out, std::vector<uint8_t>& buf,
         for (int r = 0; r < n_out; ++r) {
             for (int sb = 0; sb < nsb; ++sb) {
                 uint8_t* p = buf.data() + ((size_t) r * nsb + sb) * 98u;
-                const uint16_t d = __half_as_ushort(__float2half_rn(0.002f + 0.003f * ((float) (rng() & 255) / 255.0f)));
+                const uint16_t d = f16_bits_of(__float2half_rn(0.002f + 0.003f * ((float) (rng() & 255) / 255.0f)));
                 p[0] = (uint8_t) (d & 0xffu); p[1] = (uint8_t) (d >> 8);
                 for (int j = 2; j < 98; ++j) p[j] = (uint8_t) (rng() & 0xffu);
             }
@@ -116,7 +117,7 @@ void fill_weights(int ggml_type, int n_in, int n_out, std::vector<uint8_t>& buf,
         for (int r = 0; r < n_out; ++r) {
             for (int b = 0; b < nb; ++b) {
                 uint8_t* p = buf.data() + ((size_t) r * nb + b) * 18u;
-                const uint16_t d = __half_as_ushort(__float2half_rn(0.003f + 0.004f * ((float) (rng() & 255) / 255.0f)));
+                const uint16_t d = f16_bits_of(__float2half_rn(0.003f + 0.004f * ((float) (rng() & 255) / 255.0f)));
                 p[0] = (uint8_t) (d & 0xffu); p[1] = (uint8_t) (d >> 8);
                 for (int j = 2; j < 18; ++j) p[j] = (uint8_t) (rng() & 0xffu);
             }
@@ -126,7 +127,7 @@ void fill_weights(int ggml_type, int n_in, int n_out, std::vector<uint8_t>& buf,
         for (int r = 0; r < n_out; ++r) {
             for (int sb = 0; sb < nsb; ++sb) {
                 uint8_t* p = buf.data() + ((size_t) r * nsb + sb) * 110u;
-                const uint16_t d = __half_as_ushort(__float2half_rn(0.002f + 0.003f * ((float) (rng() & 255) / 255.0f)));
+                const uint16_t d = f16_bits_of(__float2half_rn(0.002f + 0.003f * ((float) (rng() & 255) / 255.0f)));
                 p[0] = (uint8_t) (d & 0xffu); p[1] = (uint8_t) (d >> 8);
                 for (int j = 2; j < 110; ++j) p[j] = (uint8_t) (rng() & 0xffu);
             }
@@ -136,7 +137,7 @@ void fill_weights(int ggml_type, int n_in, int n_out, std::vector<uint8_t>& buf,
         for (int r = 0; r < n_out; ++r) {
             for (int sb = 0; sb < nsb; ++sb) {
                 uint8_t* p = buf.data() + ((size_t) r * nsb + sb) * 136u;
-                const uint16_t d = __half_as_ushort(__float2half_rn(0.001f + 0.002f * ((float) (rng() & 255) / 255.0f)));
+                const uint16_t d = f16_bits_of(__float2half_rn(0.001f + 0.002f * ((float) (rng() & 255) / 255.0f)));
                 p[0] = (uint8_t) (d & 0xffu); p[1] = (uint8_t) (d >> 8);
                 for (int j = 2; j < 136; ++j) p[j] = (uint8_t) (rng() & 0xffu);
             }
@@ -250,7 +251,7 @@ void test_prefill_type(int ggml_type, const char* name, int K, int N, int T, boo
     fill_weights(ggml_type, K, N, h_w, rng);
     std::vector<uint16_t> h_x((size_t) T * K);
     std::normal_distribution<float> nd(0.0f, 1.0f);
-    for (uint16_t& v : h_x) v = __half_as_ushort(__float2half_rn(nd(rng)));
+    for (uint16_t& v : h_x) v = f16_bits_of(__float2half_rn(nd(rng)));
 
     void *d_w = nullptr, *d_scratch = nullptr;
     uint16_t* d_x = nullptr;
@@ -598,7 +599,7 @@ int main(int argc, char** argv) {
             std::vector<uint8_t> hw;
             fill_weights(14, K, N, hw, rng);
             std::vector<uint16_t> hx((size_t) T * K);
-            for (uint16_t& h : hx) h = __half_as_ushort(__float2half_rn(nd(rng)));
+            for (uint16_t& h : hx) h = f16_bits_of(__float2half_rn(nd(rng)));
             std::vector<float> hy0((size_t) T * ldy);
             for (float& v : hy0) v = nd(rng);
             uint8_t* dw = nullptr; uint16_t* dx = nullptr; float *dy_a = nullptr, *dy_b = nullptr;

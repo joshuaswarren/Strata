@@ -151,9 +151,14 @@ public:
     /// many rows only: the first `n` drafts and probabilities are bitwise the ones a full block makes (every row is its own column, the walk goes left to right);
     /// draft() returns token 0 with probability 0 for the rest.  Before prepare() / the first draft(); a later change drops the captured graphs.
     void set_max_drafts(int n);
-    /// Spec S2 (STRATA_UBTREE): enable zero-retrain compact T<=8 UBTree selection inside the draft graph.
+    /// Spec S2 (STRATA_UBTREE): enable zero-retrain compact UBTree selection inside the draft graph.
     void set_tree_mode(bool on, bool tail_sink = true);
     bool tree_mode() const { return tree_mode_; }
+    /// The most nodes a tree-mode draft emits (1..TreePlan::kMaxT; default kRows = the 8-node
+    /// T<=8 behaviour).  `rows` drafter distributions still cap the tree's depth; a wider tree
+    /// only branches more per depth.  A later change drops the captured tree graphs.
+    void set_tree_max_t(int n);
+    int tree_max_t() const { return tree_max_t_; }
     /// Populate `plan` from the most recent draft() / draft_finish() when tree_mode() is enabled.
     void last_tree(strata::spec::TreePlan& plan) const;
 
@@ -251,6 +256,7 @@ private:
     cudaGraphExec_t exec_tree_[kRows + 1] = {};
     const float* graph_taps_ = nullptr;
     int ndraft_ = kDrafts;
+    int tree_max_t_ = kRows;         ///< nodes the tree selector emits (<= TreePlan::kMaxT)
     bool tree_mode_ = false;
     bool tree_sink_ = true;          ///< drafts a window can use (set_max_drafts)
     int64_t have_ctx_ = 0;
