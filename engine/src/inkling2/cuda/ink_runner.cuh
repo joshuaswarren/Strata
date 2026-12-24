@@ -5902,7 +5902,8 @@ struct InkCudaRunner {
                         d_pos, cur_max_pos, M, mode, p0_val,
                         d_q, d_rel_table, d_sinks, d_gate_attn,
                         (mode == 2) ? d_k : nullptr, (mode == 2) ? d_v : nullptr, (mode == 2) ? d_tree_anc : nullptr,
-                        d_attn_pm, d_attn_pl, d_attn_po, d_attn_out, st);
+                        d_attn_pm, d_attn_pl, d_attn_po, d_attn_out, st,
+                        host_kv_raw_k[visit], host_kv_raw_v[visit]);
               } else {
                 // #6671: a verify tree uses the one-token step's split count, so row m is the value the step at that position gives (the key split, the
                 // warp walk and the merge are the same; only the count differed: 8 for M > 1 against 16 / 32 for M == 1)
@@ -6078,7 +6079,8 @@ struct InkCudaRunner {
                     d_pos, cur_max_pos, M, mode, p0_val,
                     d_q, d_rel_table, d_sinks, d_gate_attn,
                     nullptr, nullptr, nullptr,
-                    d_attn_pm, d_attn_pl, d_attn_po, d_attn_out, st);
+                    d_attn_pm, d_attn_pl, d_attn_po, d_attn_out, st,
+                    host_kv_raw_k[visit], host_kv_raw_v[visit]);
             } else {
                 dim3 g3(kInkKVHeads, M);
                 k_ink_flash_gqa_gqa3<<<g3, 128, 0, st>>>(

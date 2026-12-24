@@ -23,6 +23,7 @@
 
 #include "ink_attn.cuh"
 #include "ink_cuda.cuh"
+#include "ink_host_attn.h"
 #include "strata/platform/cgroup_mem.hpp"
 
 #include <algorithm>
@@ -442,6 +443,7 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_finalize_gate(
 struct InkElasticKvSsd {
     static constexpr int kNumGlobalVisits = 8;
     static constexpr int kPageTokens      = 2048;  // Matches kInkPfKvTile = 2048; exact 64 KiB multiple for all 4 KV formats!
+    static constexpr int kHostAttnMinRange = 4096; // STRATA_INK_HOST_ATTN: engage only when the Tier-1 range exceeds this (16 MB of KV) - below it the thread round-trip costs more than the PCIe reads save
     static constexpr size_t kAlignBytes   = 16384u; // 16 KiB NVMe alignment (zero read-amp!)
 
     bool enabled = false;
@@ -517,6 +519,24 @@ struct InkElasticKvSsd {
     float* d_run_l = nullptr;
     float* d_run_o = nullptr;
     int run_cap_M = 0;
+
+    // STRATA_INK_HOST_ATTN=1 (off by default): the Tier-1 mapped-RAM range of the decode pass is attended
+    // on CPU threads (ink_host_attn.h); the GPU keeps [0, dev_cap) + sinks + tree ancestors.  FP16 KV only.
+    bool        ha_checked = false;
+    bool        ha_on      = false;
+    int         ha_threads = 1;
+    int         ha_capM    = 0;
+    float*      h_ha_q     = nullptr;   // pinned request/result buffers (cudaHostAlloc)
+    float*      h_ha_rt    = nullptr;
+    int32_t*    h_ha_pos   = nullptr;
+    int32_t*    h_ha_slots = nullptr;
+    float*      h_ha_pm    = nullptr;
+    float*      h_ha_pl    = nullptr;
+    float*      h_ha_po    = nullptr;
+    float*      d_ha_pm    = nullptr;   // device partial buffers, [capM, 24, 8(,128)]
+    float*      d_ha_pl    = nullptr;
+    float*      d_ha_po    = nullptr;
+    cudaEvent_t ha_ev      = nullptr;
 
     // Inverted-loop O(1)-VRAM prefill multi-QChunk accumulators (<= 24 MiB VRAM for M=2048!)
     float* d_pf_m_all = nullptr;
@@ -1206,6 +1226,57 @@ struct InkElasticKvSsd {
         d_run_o = dalloc<float>((size_t)run_cap_M * kInkHeads * kInkHeadDim);
     }
 
+    /// STRATA_INK_HOST_ATTN=1, checked once (off by default; the baseline path is byte-identical when off).
+    bool host_attn_on() {
+        if (!ha_checked) {
+            ha_checked = true;
+            const char* e = std::getenv("STRATA_INK_HOST_ATTN");
+            ha_on = (e != nullptr && e[0] == '1');
+            const unsigned hc = std::thread::hardware_concurrency();
+            ha_threads = (int)std::max(1u, std::min(8u, hc ? hc : 1u));
+        }
+        return ha_on;
+    }
+
+    /// Pinned request/result + device partial buffers for the host-attention path (grown by M).
+    bool ensure_host_attn_bufs(int M) {
+        if (M <= ha_capM && d_ha_po) return true;
+        if (h_ha_q)     { cudaFreeHost(h_ha_q);     h_ha_q = nullptr; }
+        if (h_ha_rt)    { cudaFreeHost(h_ha_rt);    h_ha_rt = nullptr; }
+        if (h_ha_pos)   { cudaFreeHost(h_ha_pos);   h_ha_pos = nullptr; }
+        if (h_ha_slots) { cudaFreeHost(h_ha_slots); h_ha_slots = nullptr; }
+        if (h_ha_pm)    { cudaFreeHost(h_ha_pm);    h_ha_pm = nullptr; }
+        if (h_ha_pl)    { cudaFreeHost(h_ha_pl);    h_ha_pl = nullptr; }
+        if (h_ha_po)    { cudaFreeHost(h_ha_po);    h_ha_po = nullptr; }
+        if (d_ha_pm)    { cudaFree(d_ha_pm); d_ha_pm = nullptr; }
+        if (d_ha_pl)    { cudaFree(d_ha_pl); d_ha_pl = nullptr; }
+        if (d_ha_po)    { cudaFree(d_ha_po); d_ha_po = nullptr; }
+        const int cap = std::max(M, 16);
+        const size_t q_el  = (size_t)cap * kInkHeads * kInkHeadDim;
+        const size_t rt_el = (size_t)cap * kInkHeads * (kInkRelExtent + 1);
+        const size_t p_el  = (size_t)cap * kInkHeads * kInkKVHeads;
+        const size_t po_el = p_el * kInkHeadDim;
+        if (cudaHostAlloc(reinterpret_cast<void**>(&h_ha_q),     q_el * sizeof(float), cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(reinterpret_cast<void**>(&h_ha_rt),    rt_el * sizeof(float), cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(reinterpret_cast<void**>(&h_ha_pos),   (size_t)cap * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(reinterpret_cast<void**>(&h_ha_slots), (size_t)cap * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(reinterpret_cast<void**>(&h_ha_pm),    p_el * sizeof(float), cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(reinterpret_cast<void**>(&h_ha_pl),    p_el * sizeof(float), cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(reinterpret_cast<void**>(&h_ha_po),    po_el * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        d_ha_pm = dalloc<float>(p_el);
+        d_ha_pl = dalloc<float>(p_el);
+        d_ha_po = dalloc<float>(po_el);
+        if (!ha_ev && cudaEventCreateWithFlags(&ha_ev, cudaEventDisableTiming) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        ha_capM = cap;
+        return true;
+    }
+
     /// Ensure inverted-loop prefill accumulators for `n_qc` query chunks of 256 tokens
     bool ensure_pf_multi_qc(int n_qc) {
         if (n_qc <= pf_qchunk_cap && d_pf_o_all) return true;
@@ -1369,7 +1440,8 @@ struct InkElasticKvSsd {
         const int32_t* d_pos, int max_qpos, int M, int mode, int p0_val,
         const float* d_q, const float* d_rel_table, const float* d_sinks, const float* d_gate_attn,
         const float* tree_k, const float* tree_v, const uint8_t* tree_anc,
-        float* d_attn_pm, float* d_attn_pl, float* d_attn_po, float* d_attn_out, cudaStream_t st) {
+        float* d_attn_pm, float* d_attn_pl, float* d_attn_po, float* d_attn_out, cudaStream_t st,
+        const void* host_k = nullptr, const void* host_v = nullptr) {
         const int gv = global_visit_idx(visit);
         ensure_decode_run_bufs(M);
         const int n_sp = (M == 1 || mode == 2) ? kInkAttnMaxSplits : kInkAttnSplits;
@@ -1392,14 +1464,62 @@ struct InkElasticKvSsd {
         };
         if (n_active_ssd_pages > 0) kick_page(0, 0);
 
-        // Pass 0: Tier 0 (VRAM) + Tier 1 (Host RAM) [0 .. ssd_base) + per-query sink + Tree ancestors
+        // STRATA_INK_HOST_ATTN=1: the Tier-1 mapped-RAM range [dev_cap, ssd_base) of pass 0 is attended on
+        // CPU threads while the GPU covers [0, dev_cap) + sink + tree (RAM ~45 GB/s vs PCIe ~14-25 GB/s,
+        // plus e^-30 V-read pruning; FP16 KV only).  Off by default: ha=false reproduces the old pass 0.
+        const bool ha = host_attn_on() && kv_t01.kv_fmt == 0 && host_k && host_v
+                        && kv_t01.host_cap > 0 && committed_end > kv_t01.dev_cap + kHostAttnMinRange
+                        && ensure_host_attn_bufs(M);
+        const int gpu_end = ha ? kv_t01.dev_cap : ssd_base;
+        if (ha) {
+            cudaMemcpyAsync(h_ha_q, d_q, (size_t)M * kInkHeads * kInkHeadDim * sizeof(float),
+                            cudaMemcpyDeviceToHost, st);
+            cudaMemcpyAsync(h_ha_rt, d_rel_table, (size_t)M * kInkHeads * (kInkRelExtent + 1) * sizeof(float),
+                            cudaMemcpyDeviceToHost, st);
+            cudaMemcpyAsync(h_ha_pos, d_pos, (size_t)M * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+            if (mode == 1 && d_slots)
+                cudaMemcpyAsync(h_ha_slots, d_slots, (size_t)M * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+            cudaEventRecord(ha_ev, st);
+        }
+
+        // Pass 0: Tier 0 (VRAM) [+ Tier 1 (Host RAM) when !ha] [0 .. gpu_end) + per-query sink + Tree ancestors
         k_ink_flash_gqa_splitk_range<<<gsp, 128, 0, st>>>(
             d_q, d_rel_table, d_sinks, kv_t01, (mode == 1) ? d_slots : nullptr, slot0, d_pos,
             (mode == 2) ? tree_k : nullptr, (mode == 2) ? tree_v : nullptr, (mode == 2) ? tree_anc : nullptr,
-            p0_val, 0, ssd_base, /*include_sink=*/true, /*include_tree=*/(mode == 2),
+            p0_val, 0, gpu_end, /*include_sink=*/true, /*include_tree=*/(mode == 2),
             d_attn_pm, d_attn_pl, d_attn_po, M, n_sp);
         k_ink_flash_gqa_fold_splits<<<gr, 128, 0, st>>>(
             d_attn_pm, d_attn_pl, d_attn_po, d_run_m, d_run_l, d_run_o, M, n_sp, /*is_first=*/true);
+
+        if (ha) {
+            if (cudaEventSynchronize(ha_ev) == cudaSuccess) {
+                // host_k/host_v are the mapped host pointers behind kv_t01.h_k_f16/h_v_f16 (same memory);
+                // the event also orders every prior stream op, so this step's committed KV is visible.
+                const int tb = tree_k ? h_ha_pos[0] : -1;
+                ink2::ink_host_attn_f16((const uint16_t*)host_k, (const uint16_t*)host_v,
+                                        kv_t01.host_cap, kv_t01.dev_cap,
+                                        h_ha_q, h_ha_rt, (mode == 1) ? h_ha_slots : nullptr, slot0,
+                                        h_ha_pos, tb, M, ha_threads, h_ha_pm, h_ha_pl, h_ha_po);
+                const size_t pmlb = (size_t)M * kInkHeads * kInkKVHeads * sizeof(float);
+                cudaMemcpyAsync(d_ha_pm, h_ha_pm, pmlb, cudaMemcpyHostToDevice, st);
+                cudaMemcpyAsync(d_ha_pl, h_ha_pl, pmlb, cudaMemcpyHostToDevice, st);
+                cudaMemcpyAsync(d_ha_po, h_ha_po, pmlb * kInkHeadDim, cudaMemcpyHostToDevice, st);
+                k_ink_flash_gqa_fold_splits<<<gr, 128, 0, st>>>(
+                    d_ha_pm, d_ha_pl, d_ha_po, d_run_m, d_run_l, d_run_o, M, kInkKVHeads, /*is_first=*/false);
+            } else {
+                // host path failed: cover Tier 1 on the GPU exactly as the un-flagged pass 0 would have.
+                // The real tree args must ride along even with include_tree=false - committed_end is
+                // bounded at q_pos[0] only while tree_k is non-null, otherwise the tree rows get attended twice.
+                k_ink_flash_gqa_splitk_range<<<gsp, 128, 0, st>>>(
+                    d_q, d_rel_table, d_sinks, kv_t01, (mode == 1) ? d_slots : nullptr, slot0, d_pos,
+                    (mode == 2) ? tree_k : nullptr, (mode == 2) ? tree_v : nullptr, (mode == 2) ? tree_anc : nullptr,
+                    p0_val, kv_t01.dev_cap, ssd_base,
+                    /*include_sink=*/false, /*include_tree=*/false,
+                    d_attn_pm, d_attn_pl, d_attn_po, M, n_sp);
+                k_ink_flash_gqa_fold_splits<<<gr, 128, 0, st>>>(
+                    d_attn_pm, d_attn_pl, d_attn_po, d_run_m, d_run_l, d_run_o, M, n_sp, /*is_first=*/false);
+            }
+        }
 
         // Pass 1..P: Stream Tier-2 SSD pages double-buffered with async background NVMe prefetcher!
         for (int pg = 0; pg < n_active_ssd_pages; ++pg) {
@@ -1511,6 +1631,18 @@ struct InkElasticKvSsd {
         if (d_pf_m_all) { cudaFree(d_pf_m_all); d_pf_m_all = nullptr; }
         if (d_pf_l_all) { cudaFree(d_pf_l_all); d_pf_l_all = nullptr; }
         if (d_pf_o_all) { cudaFree(d_pf_o_all); d_pf_o_all = nullptr; }
+        if (d_ha_pm)    { cudaFree(d_ha_pm);    d_ha_pm = nullptr; }
+        if (d_ha_pl)    { cudaFree(d_ha_pl);    d_ha_pl = nullptr; }
+        if (d_ha_po)    { cudaFree(d_ha_po);    d_ha_po = nullptr; }
+        if (h_ha_q)     { cudaFreeHost(h_ha_q);     h_ha_q = nullptr; }
+        if (h_ha_rt)    { cudaFreeHost(h_ha_rt);    h_ha_rt = nullptr; }
+        if (h_ha_pos)   { cudaFreeHost(h_ha_pos);   h_ha_pos = nullptr; }
+        if (h_ha_slots) { cudaFreeHost(h_ha_slots); h_ha_slots = nullptr; }
+        if (h_ha_pm)    { cudaFreeHost(h_ha_pm);    h_ha_pm = nullptr; }
+        if (h_ha_pl)    { cudaFreeHost(h_ha_pl);    h_ha_pl = nullptr; }
+        if (h_ha_po)    { cudaFreeHost(h_ha_po);    h_ha_po = nullptr; }
+        if (ha_ev)      { cudaEventDestroy(ha_ev);  ha_ev = nullptr; }
+        ha_capM = 0;
         run_cap_M = 0;
         pf_qchunk_cap = 0;
         page_written.clear();
