@@ -4006,10 +4006,39 @@ bool g_stage_grid = [] {
 // The single-matrix mmvq (128-thread blocks, one per 4 rows) pays the 2-8 KB staging per block: on the RTX 5070 its
 // IQ2_XS / IQ2_S / IQ1_M calls were 10-20% slower staged at 3-8 columns (iq_multi_parity --bench), while the grouped
 // expert kernels gain.  So mmvq stages only with STRATA_IQ_STAGE_GRID_MMVQ=1 (bitwise the same either way).
-bool g_stage_grid_mmvq = g_stage_grid && [] {
-    const char* v = std::getenv("STRATA_IQ_STAGE_GRID_MMVQ");
-    return v != nullptr && v[0] == '1';
-}();
+inline int mmvq_stage_grid_env() noexcept {
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_IQ_STAGE_GRID_MMVQ");
+        if (v == nullptr || v[0] == '\x00') return -1;
+        return v[0] == '1' ? 1 : 0;
+    }();
+    return env;
+}
+// STRATA_IQ_STAGE_GRID_MMVQ=1 forces staging for every mmvq i-quant that has a grid table; =0 forces off.
+// Unset: IQ2_S (type 22) stages on sm_86 (RTX 3090 class): coreglass#77 showed 120 registers without the LUT in
+// shared memory and high spill traffic; grouped expert paths already stage iq2s_grid every block.
+template<int TY>
+bool mmvq_stage_grid_on() {
+    if (!g_stage_grid) return false;
+    const int env = mmvq_stage_grid_env();
+    if (env >= 0) return env == 1;
+    if constexpr (TY != 22) return false;
+#if defined(__HIPCC__)
+    return false;
+#else
+    static int per_dev[64];   // 0 unknown, 1 off, 2 on
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    if (!per_dev[dev]) {
+        int maj = 0, mnr = 0;
+        const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+        if (!ok) cudaGetLastError();
+        per_dev[dev] = ok && maj == 8 && mnr == 6 ? 2 : 1;
+    }
+    return per_dev[dev] == 2;
+#endif
+}
 // IQ3_XXS's and IQ3_S's codebooks and sign-mask tables staged in shared memory by the grouped expert kernels (the
 // single-matrix mmvq does not): bitwise the same either way.  OPT-IN: STRATA_IQ_STAGE_TABLES=1.  The PR (#1424) made it
 // the default on compute capability 6.0 (GP100: no __dp4a, these kernels decode-bound at 70-140 GB/s); on a Tesla P100
@@ -4099,7 +4128,7 @@ void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int
     if constexpr (!kSplit<TY>) mmvq_kernel<TY><<<grid, block, 0, s>>>(W, rb, X, y, n_in, n_out, ncols);
     else if (g_old_kernels || split_off<TY>()) mmvq_kernel<TY><<<grid, block, 0, s>>>(W, rb, X, y, n_in, n_out, ncols);
     else if constexpr (kStageIqGrid<TY>) {
-        if (!g_stage_grid_mmvq) {
+        if (!mmvq_stage_grid_on<TY>()) {
             launch_mmvq_multi_nc<TY, false>(grid, block, s, W, rb, X, y, n_in, n_out, ncols);
             return;
         }
